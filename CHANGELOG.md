@@ -13,11 +13,25 @@ and the project follows Semantic Versioning.
   - `dijkstra_delta` with an automatic bucket width (average edge weight, at least 1).
   - `dijkstra_delta_with_delta` for experimenting with an explicit bucket width.
   - `find_shortest_path_delta` high-level helper.
-- Extend the `weighted_path` binary with `--heap delta` (normal and profile modes).
-- Add Delta-stepping to the Criterion reference and heap-comparison benchmark
-  groups, including distance cross-checks against the other implementations.
-- Extend README with Delta-stepping usage, complexity, performance notes, and
-  benchmark column.
+- Implement a **parallel Delta-stepping** variant on rayon:
+  - `dijkstra_delta_parallel` / `dijkstra_delta_parallel_with_delta` and the
+    `find_shortest_path_delta_parallel` helper.
+  - Parallel rounds drain each bucket concurrently with lock-free CAS
+    relaxation on packed `(distance, predecessor)` atomic words; per-task
+    insertion buffers are merged at the round boundary, which acts as the
+    barrier between rounds. Heavy edges are relaxed in a second parallel pass.
+  - Distances are deterministic; paths may differ from the sequential variant
+    on ties.
+- Add `rayon` as the crate's first substantive dependency (for the parallel
+  Delta-stepping variant only).
+- Extend the `weighted_path` binary with `--heap delta` and `--heap delta-par`
+  (normal and profile modes).
+- Add both Delta-stepping variants to the Criterion reference and
+  heap-comparison benchmark groups, including distance cross-checks against
+  the other implementations.
+- Extend README with Delta-stepping usage, complexity, performance notes
+  (including the measured sequential-vs-parallel crossover), and benchmark
+  columns.
 
 ### Fixed
 
