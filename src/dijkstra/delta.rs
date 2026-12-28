@@ -117,13 +117,6 @@ pub fn dijkstra_delta_with_delta(
             for node in batch {
                 let node_distance = distances[node];
 
-                // Once a node is processed in phase `phase`, its distance is
-                // final: every remaining candidate path is heavier than
-                // (phase + 1) * delta > node_distance.
-                if node == end {
-                    break 'phases;
-                }
-
                 settled.push(node);
 
                 // Relax light edges (weight <= delta). Improvements always
@@ -170,6 +163,16 @@ pub fn dijkstra_delta_with_delta(
         }
 
         phase += 1;
+
+        // Early termination: bucket `phase - 1` (and all earlier buckets) has
+        // been fully processed, so every node whose tentative distance is
+        // below `phase * delta` is settled. If `end`'s distance falls below
+        // that threshold, it is final: any remaining candidate path would
+        // have to pass through a node with tentative distance >= phase *
+        // delta, and can only be longer.
+        if u64::from(distances[end]) < u64::from(phase) * delta_units {
+            break 'phases;
+        }
     }
 
     if distances[end] == u32::MAX {
