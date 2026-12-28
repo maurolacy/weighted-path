@@ -1,8 +1,8 @@
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use std::fs;
 use weighted_path::dijkstra::{
-    dijkstra_dial, dijkstra_fibonacci, dijkstra_fibonacci_unsafe, dijkstra_pairing, dijkstra_radix,
-    find_shortest_path, find_shortest_path_directed, parse_graph,
+    dijkstra_delta, dijkstra_dial, dijkstra_fibonacci, dijkstra_fibonacci_unsafe, dijkstra_pairing,
+    dijkstra_radix, find_shortest_path, find_shortest_path_directed, parse_graph,
 };
 
 fn generate_test_graph(num_nodes: usize, edge_density: f64, directed: bool) -> Vec<String> {
@@ -222,6 +222,11 @@ fn benchmark_reference(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::new("dial", name), &adj_list, |b, graph| {
             b.iter(|| black_box(dijkstra_dial(0, graph.len() - 1, graph)))
         });
+
+        // Delta-stepping: Dijkstra over same adjacency list
+        group.bench_with_input(BenchmarkId::new("delta", name), &adj_list, |b, graph| {
+            b.iter(|| black_box(dijkstra_delta(0, graph.len() - 1, graph)))
+        });
     }
 
     group.finish();
@@ -305,6 +310,7 @@ fn benchmark_fibonacci_heap_comparison(c: &mut Criterion) {
         let res_pairing = dijkstra_pairing(0, adj_list.len() - 1, &adj_list);
         let res_radix = dijkstra_radix(0, adj_list.len() - 1, &adj_list);
         let res_dial = dijkstra_dial(0, adj_list.len() - 1, &adj_list);
+        let res_delta = dijkstra_delta(0, adj_list.len() - 1, &adj_list);
 
         // Different heaps may produce different (but equally optimal) paths.
         // We only require the total distance to match.
@@ -326,6 +332,11 @@ fn benchmark_fibonacci_heap_comparison(c: &mut Criterion) {
         assert_eq!(
             res_dial.1, res_safe.1,
             "Distance mismatch for {} (dial vs safe)",
+            name
+        );
+        assert_eq!(
+            res_delta.1, res_safe.1,
+            "Distance mismatch for {} (delta vs safe)",
             name
         );
 
@@ -360,6 +371,11 @@ fn benchmark_fibonacci_heap_comparison(c: &mut Criterion) {
         // Benchmark Dial's algorithm
         group.bench_with_input(BenchmarkId::new("dial", name), &adj_list, |b, graph| {
             b.iter(|| black_box(dijkstra_dial(0, graph.len() - 1, graph)))
+        });
+
+        // Benchmark Delta-stepping
+        group.bench_with_input(BenchmarkId::new("delta", name), &adj_list, |b, graph| {
+            b.iter(|| black_box(dijkstra_delta(0, graph.len() - 1, graph)))
         });
     }
 
