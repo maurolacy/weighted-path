@@ -3,7 +3,11 @@
 //! Unlike the heaps in this crate, Delta-stepping is not a priority queue but
 //! an alternative relaxation strategy. It is included because its bucket
 //! structure is what makes Dijkstra amenable to parallelisation; this module
-//! provides the sequential baseline.
+//! provides both a sequential baseline and a shared-memory parallel variant
+//! built on rayon.
+
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Delta-stepping implementation of Dijkstra's shortest path algorithm.
 ///
@@ -221,6 +225,259 @@ fn default_delta(graph: &[Vec<(usize, u32)>]) -> u32 {
     (total_weight / edge_count).max(1) as u32
 }
 
+/// Insertions collected during a parallel round: `(bucket_index, node)`.
+type Insertions = Vec<(usize, usize)>;
+
+/// Delta-stepping, parallel variant (shared memory, rayon-based).
+///
+/// Same algorithm and bucket structure as [`dijkstra_delta`], but the nodes
+/// of each batch are relaxed in parallel with rayon, one *round* at a time:
+/// every round processes the current bucket's nodes concurrently, collects
+/// insertions in per-task buffers, and merges them at the round boundary,
+/// which acts as the barrier between rounds. Heavy edges are relaxed in a
+/// second parallel pass once the bucket has drained.
+///
+/// Distances are deterministic. Paths may differ from the sequential
+/// implementation (and from the heap-based variants) when several optimal
+/// paths exist, per this crate's usual convention.
+///
+/// Limitations: node IDs must fit in 32 bits, since each node's
+/// (distance, predecessor) pair is packed into a single atomic word. Uses
+/// rayon's global thread pool; for small graphs the sequential
+/// [`dijkstra_delta`] is likely to be faster.
+///
+/// # Example
+///
+/// ```
+/// use weighted_path::dijkstra::dijkstra_delta_parallel;
+///
+/// // Build adjacency list: graph[u] contains (v, weight) edges
+/// let graph = vec![
+///     vec![(1, 2), (2, 5)],  // Node 0 -> Node 1 (weight 2), Node 0 -> Node 2 (weight 5)
+///     vec![(2, 1), (3, 4)],  // Node 1 -> Node 2 (weight 1), Node 1 -> Node 3 (weight 4)
+///     vec![(3, 2)],          // Node 2 -> Node 3 (weight 2)
+///     vec![],                // Node 3 (no outgoing edges)
+/// ];
+///
+/// let (path, distance) = dijkstra_delta_parallel(0, 3, &graph);
+///
+/// assert_eq!(path, vec![0, 1, 2, 3]);
+/// assert_eq!(distance, Some(5));
+/// ```
+pub fn dijkstra_delta_parallel(
+    start: usize,
+    end: usize,
+    graph: &[Vec<(usize, u32)>],
+) -> (Vec<usize>, Option<u32>) {
+    let delta = default_delta(graph);
+    dijkstra_delta_parallel_with_delta(start, end, graph, delta)
+}
+
+/// Parallel Delta-stepping with an explicit bucket width.
+///
+/// Identical to [`dijkstra_delta_parallel`], but with a caller-chosen
+/// `delta`. See [`dijkstra_delta_with_delta`] for the semantics of `delta`.
+///
+/// # Panics
+///
+/// Panics if `delta` is 0.
+pub fn dijkstra_delta_parallel_with_delta(
+    start: usize,
+    end: usize,
+    graph: &[Vec<(usize, u32)>],
+    delta: u32,
+) -> (Vec<usize>, Option<u32>) {
+    assert!(delta >= 1, "delta must be at least 1");
+
+    let num_nodes = graph.len();
+
+    // Packed (distance, predecessor) per node: distance in the high 32 bits,
+    // predecessor in the low 32 bits. A single atomic word keeps the pair
+    // consistent under concurrent relaxation.
+    let mut initial = vec![pack(u32::MAX, 0); num_nodes];
+    initial[start] = pack(0, start);
+    let state: Vec<AtomicU64> = initial.into_iter().map(AtomicU64::new).collect();
+
+    // Bucket i holds nodes whose tentative distance lies in
+    // [i * delta, (i + 1) * delta), created on demand.
+    let mut buckets: Vec<Vec<usize>> = vec![vec![start]];
+    let delta_units = u64::from(delta);
+
+    let mut phase: usize = 0;
+    let mut settled_all: Vec<usize> = Vec::new();
+
+    'phases: while phase < buckets.len() {
+        if buckets[phase].is_empty() {
+            phase += 1;
+            continue;
+        }
+
+        // Drain the current bucket in parallel rounds. Each round relaxes
+        // the light edges of every node in the batch concurrently; improved
+        // nodes re-enter the current bucket (or spill into the next one),
+        // and the fold/reduce boundary acts as the barrier between rounds.
+        loop {
+            if buckets[phase].is_empty() {
+                break;
+            }
+            let batch = std::mem::take(&mut buckets[phase]);
+
+            let (insertions, settled): (Insertions, Vec<usize>) = batch
+                .par_iter()
+                .fold(
+                    || (Vec::new(), Vec::new()),
+                    |mut acc, &node| {
+                        for &(neighbour, weight) in &graph[node] {
+                            if weight <= delta {
+                                try_relax(&state, node, neighbour, weight, delta_units, &mut acc.0);
+                            }
+                        }
+                        acc.1.push(node);
+                        acc
+                    },
+                )
+                .reduce(
+                    || (Vec::new(), Vec::new()),
+                    |mut a, b| {
+                        a.0.extend(b.0);
+                        a.1.extend(b.1);
+                        a
+                    },
+                );
+
+            settled_all.extend(settled);
+
+            // Single-threaded merge between rounds: re-entries stay in the
+            // current bucket, everything else lands in its future bucket.
+            for (bucket_index, node) in insertions {
+                if bucket_index == phase {
+                    buckets[phase].push(node);
+                } else {
+                    push_to_bucket(&mut buckets, bucket_index, node);
+                }
+            }
+        }
+
+        // Heavy pass happens next.
+        //
+        // The bucket is empty: relax the heavy edges (weight > delta) of the
+        // settled nodes in parallel. Heavy relaxations always land in later
+        // buckets, so they cannot interfere with the current phase. Stale
+        // duplicates in `settled_all` are harmless: they re-relax with the
+        // node's final distance, which cannot improve anything.
+        let heavy_insertions: Insertions = std::mem::take(&mut settled_all)
+            .par_iter()
+            .fold(
+                Vec::new,
+                |mut acc, &node| {
+                    for &(neighbour, weight) in &graph[node] {
+                        if weight > delta {
+                            try_relax(&state, node, neighbour, weight, delta_units, &mut acc);
+                        }
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                Vec::new,
+                |mut a, b| {
+                    a.extend(b);
+                    a
+                },
+            );
+
+        for (bucket_index, node) in heavy_insertions {
+            push_to_bucket(&mut buckets, bucket_index, node);
+        }
+
+        phase += 1;
+
+        // Early termination: bucket `phase - 1` (and all earlier buckets) has
+        // been fully processed, so every node whose tentative distance is
+        // below `phase * delta` is settled. If `end`'s distance falls below
+        // that threshold, it is final: any remaining candidate path would
+        // have to pass through a node with tentative distance >= phase *
+        // delta, and can only be longer.
+        if u64::from(unpack_dist(state[end].load(Ordering::Acquire))) < phase as u64 * delta_units {
+            break 'phases;
+        }
+    }
+
+    let final_state = state[end].load(Ordering::Acquire);
+    if unpack_dist(final_state) == u32::MAX {
+        return (Vec::new(), None);
+    }
+
+    // Reconstruct the path. The predecessor is packed into the same atomic
+    // word as the distance, so the pair is always consistent; the walk
+    // terminates at the start node (the only node at distance 0, and the
+    // sentinel value of its own predecessor).
+    let mut path = Vec::new();
+    let mut current = end;
+    while current != start {
+        path.push(current);
+        current = unpack_prev(state[current].load(Ordering::Acquire));
+    }
+    path.push(start);
+    path.reverse();
+
+    (path, Some(unpack_dist(final_state)))
+}
+
+/// Pack a (distance, predecessor) pair into a single atomic word.
+#[inline]
+fn pack(dist: u32, prev: usize) -> u64 {
+    (u64::from(dist) << 32) | prev as u64
+}
+
+/// Unpack the distance from a packed (distance, predecessor) word.
+#[inline]
+fn unpack_dist(packed: u64) -> u32 {
+    (packed >> 32) as u32
+}
+
+/// Unpack the predecessor from a packed (distance, predecessor) word.
+#[inline]
+fn unpack_prev(packed: u64) -> usize {
+    (packed & 0xFFFF_FFFF) as usize
+}
+
+/// Attempt to relax one edge with a lock-free compare-and-swap on the packed
+/// (distance, predecessor) state. On success, records the target bucket and
+/// node in `insertions`.
+fn try_relax(
+    state: &[AtomicU64],
+    from: usize,
+    neighbour: usize,
+    weight: u32,
+    delta_units: u64,
+    insertions: &mut Insertions,
+) {
+    let from_dist = unpack_dist(state[from].load(Ordering::Acquire));
+    let new_distance = from_dist + weight;
+
+    let mut current = state[neighbour].load(Ordering::Acquire);
+    loop {
+        if new_distance >= unpack_dist(current) {
+            return;
+        }
+        let next = pack(new_distance, from);
+        match state[neighbour].compare_exchange_weak(
+            current,
+            next,
+            Ordering::Release,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                let bucket_index = (u64::from(new_distance) / delta_units) as usize;
+                insertions.push((bucket_index, neighbour));
+                return;
+            }
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,5 +614,122 @@ mod tests {
     fn test_zero_delta_panics() {
         let graph = vec![vec![(1, 1)], vec![]];
         let _ = dijkstra_delta_with_delta(0, 1, &graph, 0);
+    }
+
+    #[test]
+    fn test_parallel_matches_binary_and_sequential() {
+        // Same case set as above: distances must match the binary heap and
+        // the sequential Delta-stepping on all of them; paths must match the
+        // expected ones where the optimum is unique.
+        let test_cases = vec![
+            // (graph, start, end, unique expected path or empty)
+            (
+                vec![vec![(1, 1)], vec![(2, 1)], vec![]],
+                0,
+                2,
+                vec![0, 1, 2],
+            ),
+            (vec![vec![], vec![]], 0, 1, vec![]),
+            (vec![vec![]], 0, 0, vec![0]),
+            (
+                vec![
+                    vec![(1, 4), (2, 2)],
+                    vec![(2, 1), (3, 5)],
+                    vec![(1, 1), (3, 8), (4, 10)],
+                    vec![(4, 2)],
+                    vec![],
+                ],
+                0,
+                4,
+                vec![0, 2, 1, 3, 4],
+            ),
+            // Multiple optimal paths: compare distances only.
+            (
+                vec![
+                    vec![(1, 1), (2, 5)],
+                    vec![(2, 1), (3, 2)],
+                    vec![(3, 3)],
+                    vec![],
+                ],
+                0,
+                3,
+                vec![],
+            ),
+        ];
+
+        for (graph, start, end, unique_expected_path) in test_cases {
+            let (_p_bin, dist_bin) = dijkstra_binary(start, end, &graph);
+            let (_p_seq, dist_seq) = dijkstra_delta(start, end, &graph);
+            let (path_par, dist_par) = dijkstra_delta_parallel(start, end, &graph);
+
+            assert_eq!(dist_bin, dist_par, "binary vs parallel distance mismatch");
+            assert_eq!(
+                dist_seq, dist_par,
+                "sequential vs parallel distance mismatch"
+            );
+
+            if !unique_expected_path.is_empty() {
+                assert_eq!(path_par, unique_expected_path);
+            }
+        }
+    }
+
+    #[test]
+    fn test_parallel_various_delta_values() {
+        // The result must be independent of the chosen bucket width.
+        let graph = vec![
+            vec![(1, 4), (2, 2)],
+            vec![(2, 1), (3, 5)],
+            vec![(1, 1), (3, 8), (4, 10)],
+            vec![(4, 2)],
+            vec![],
+        ];
+
+        let (expected_path, expected_distance) = dijkstra_binary(0, 4, &graph);
+
+        for delta in [1u32, 2, 3, 5, 7, 10, 50, 1000] {
+            let (path, distance) = dijkstra_delta_parallel_with_delta(0, 4, &graph, delta);
+            assert_eq!(
+                distance, expected_distance,
+                "Distance mismatch for delta={}",
+                delta
+            );
+            assert_eq!(path, expected_path, "Path mismatch for delta={}", delta);
+        }
+    }
+
+    #[test]
+    fn test_parallel_random_graph_cross_check() {
+        // Deterministic random graph: all implementations must agree on the
+        // distances for a set of targets.
+        let mut rng = fastrand::Rng::with_seed(42);
+        let num_nodes = 150;
+        let mut graph = vec![Vec::new(); num_nodes];
+
+        for i in 0..num_nodes {
+            for j in (i + 1)..num_nodes {
+                if rng.f64() < 0.05 {
+                    let weight = rng.u32(1..=100);
+                    graph[i].push((j, weight));
+                    graph[j].push((i, weight));
+                }
+            }
+        }
+
+        for &end in &[num_nodes / 4, num_nodes / 2, num_nodes - 1] {
+            let (_p_bin, dist_bin) = dijkstra_binary(0, end, &graph);
+            let (_p_seq, dist_seq) = dijkstra_delta(0, end, &graph);
+            let (_p_par, dist_par) = dijkstra_delta_parallel(0, end, &graph);
+
+            assert_eq!(dist_bin, dist_seq, "binary vs sequential, end={}", end);
+            assert_eq!(dist_bin, dist_par, "binary vs parallel, end={}", end);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "delta must be at least 1")]
+    fn test_parallel_zero_delta_panics() {
+        let graph = vec![vec![(1, 1)], vec![]];
+        let _ = dijkstra_delta_parallel_with_delta(0, 1, &graph, 0);
     }
 }
