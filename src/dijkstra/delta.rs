@@ -170,7 +170,7 @@ pub fn dijkstra_delta_with_delta(
         // that threshold, it is final: any remaining candidate path would
         // have to pass through a node with tentative distance >= phase *
         // delta, and can only be longer.
-        if u64::from(distances[end]) < u64::from(phase) * delta_units {
+        if u64::from(distances[end]) < phase as u64 * delta_units {
             break 'phases;
         }
     }
