@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is loosely inspired by [Keep a Changelog](https://keepachangelog.com/),
 and the project follows Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Implement **Delta-stepping** (Meyer & Sanders, 2003) as a sequential baseline:
+  - `dijkstra_delta` with an automatic bucket width (average edge weight, at least 1).
+  - `dijkstra_delta_with_delta` for experimenting with an explicit bucket width.
+  - `find_shortest_path_delta` high-level helper.
+- Extend the `weighted_path` binary with `--heap delta` (normal and profile modes).
+- Add Delta-stepping to the Criterion reference and heap-comparison benchmark
+  groups, including distance cross-checks against the other implementations.
+- Extend README with Delta-stepping usage, complexity, performance notes, and
+  benchmark column.
+
+### Fixed
+
+- Correctness of the Delta-stepping early termination: a node's distance is
+  only final once its bucket has been fully processed (nodes within the same
+  bucket can still improve each other); termination now happens after each
+  phase instead of at pop time.
+
 ## [0.6.0] - 2026-01-22
 
 ### Changed
