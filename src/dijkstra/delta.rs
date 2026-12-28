@@ -32,14 +32,14 @@
 /// // Build adjacency list: graph[u] contains (v, weight) edges
 /// let graph = vec![
 ///     vec![(1, 2), (2, 5)],  // Node 0 -> Node 1 (weight 2), Node 0 -> Node 2 (weight 5)
-///     vec![(2, 1), (3, 3)],  // Node 1 -> Node 2 (weight 1), Node 1 -> Node 3 (weight 3)
+///     vec![(2, 1), (3, 4)],  // Node 1 -> Node 2 (weight 1), Node 1 -> Node 3 (weight 4)
 ///     vec![(3, 2)],          // Node 2 -> Node 3 (weight 2)
 ///     vec![],                // Node 3 (no outgoing edges)
 /// ];
 ///
 /// let (path, distance) = dijkstra_delta(0, 3, &graph);
 ///
-/// assert_eq!(path, vec![0, 1, 3]);
+/// assert_eq!(path, vec![0, 1, 2, 3]);
 /// assert_eq!(distance, Some(5));
 /// ```
 pub fn dijkstra_delta(
