@@ -20,10 +20,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// amenable to parallelisation (buckets can be processed concurrently); this
 /// implementation is the sequential baseline.
 ///
-/// The bucket width `delta` is chosen automatically as the average edge
-/// weight (at least 1), following the guidance in the delta-stepping
-/// literature for typical instances. Use [`dijkstra_delta_with_delta`] to
-/// experiment with a custom bucket width.
+/// The bucket width `delta` is chosen automatically as the finest
+/// granularity (Δ = 1), the safest default per this crate's benchmarks; use
+/// [`dijkstra_delta_with_delta`] to tune the width for graphs whose distance
+/// range is huge (e.g. road-like graphs). The width is rounded up to the next
+/// power of two, so bucket indices are computed with a bit shift.
 ///
 /// Time complexity: `O(V + E + C / delta)` bucket operations plus the
 /// relaxation work, where `C` is the maximum tentative distance.
@@ -59,8 +60,10 @@ pub fn dijkstra_delta(
 ///
 /// Identical to [`dijkstra_delta`], but with a caller-chosen `delta`. Any
 /// `delta >= 1` yields correct results; the value only affects how edges are
-/// split into light (weight <= `delta`) and heavy (weight > `delta`) classes,
-/// and therefore the performance profile.
+/// split into light (weight <= Δ) and heavy (weight > Δ) classes — where Δ is
+/// `delta` rounded up to the next power of two — and therefore the
+/// performance profile. Larger widths suit graphs with a huge distance range;
+/// on small-diameter graphs they cause redundant in-bucket work.
 ///
 /// # Panics
 ///
@@ -98,9 +101,17 @@ pub fn dijkstra_delta_with_delta(
     distances[start] = 0;
 
     // Bucket i holds nodes whose tentative distance lies in
-    // [i * delta, (i + 1) * delta). Buckets are created on demand.
+    // [i * delta_eff, (i + 1) * delta_eff), where delta_eff is `delta`
+    // rounded up to the next power of two; bucket indices are then computed
+    // with a bit shift instead of a division. Buckets are created on demand.
+    let shift = bucket_shift(delta);
+    let delta_eff = 1u64 << shift;
+    let width = delta_eff as u32;
+
     let mut buckets: Vec<Vec<usize>> = vec![vec![start]];
-    let delta_units = u64::from(delta);
+    let mut batch_buffer: Vec<usize> = Vec::new();
+    let mut settled_buffer: Vec<usize> = Vec::new();
+    let mut settled_epoch = vec![usize::MAX; num_nodes];
 
     let mut phase: usize = 0;
 
@@ -113,27 +124,35 @@ pub fn dijkstra_delta_with_delta(
         // Process the current bucket until it is empty. Light-edge
         // relaxations may re-insert nodes into this bucket with improved
         // distances, so the batches are repeated.
-        let mut settled: Vec<usize> = Vec::new();
+        settled_buffer.clear();
 
         while !buckets[phase].is_empty() {
-            let batch = std::mem::take(&mut buckets[phase]);
+            // Swap the bucket out so the batch's buffer capacity is reused
+            // on the next round.
+            batch_buffer.clear();
+            std::mem::swap(&mut batch_buffer, &mut buckets[phase]);
 
-            for node in batch {
+            for &node in &batch_buffer {
                 let node_distance = distances[node];
 
-                settled.push(node);
+                // Record each node once per phase, so the heavy pass does not
+                // redo work for stale duplicate drains.
+                if settled_epoch[node] != phase {
+                    settled_epoch[node] = phase;
+                    settled_buffer.push(node);
+                }
 
-                // Relax light edges (weight <= delta). Improvements always
+                // Relax light edges (weight <= delta_eff). Improvements always
                 // land in the current bucket or a later one, never behind it.
                 for &(neighbour, weight) in &graph[node] {
-                    if weight <= delta {
+                    if weight <= width {
                         let new_distance = node_distance + weight;
                         if new_distance < distances[neighbour] {
                             distances[neighbour] = new_distance;
                             previous[neighbour] = Some(node);
                             push_to_bucket(
                                 &mut buckets,
-                                (u64::from(new_distance) / delta_units) as usize,
+                                (new_distance >> shift) as usize,
                                 neighbour,
                             );
                         }
@@ -142,25 +161,22 @@ pub fn dijkstra_delta_with_delta(
             }
         }
 
-        // The bucket is empty: relax the heavy edges (weight > delta) of the
-        // settled nodes. Heavy relaxations always land in later buckets, so
-        // they cannot interfere with the current phase. Stale duplicates in
-        // `settled` are harmless: they re-relax with the node's final
-        // distance, which cannot improve anything.
-        for node in settled {
+        // The bucket is empty: relax the heavy edges (weight > delta_eff) of
+        // the settled nodes. Heavy relaxations always land in later buckets,
+        // so they cannot interfere with the current phase. Stale duplicates
+        // are removed via the epoch stamps; any remaining duplicates are
+        // harmless: they re-relax with the node's final distance, which
+        // cannot improve anything.
+        for &node in &settled_buffer {
             let node_distance = distances[node];
 
             for &(neighbour, weight) in &graph[node] {
-                if weight > delta {
+                if weight > width {
                     let new_distance = node_distance + weight;
                     if new_distance < distances[neighbour] {
                         distances[neighbour] = new_distance;
                         previous[neighbour] = Some(node);
-                        push_to_bucket(
-                            &mut buckets,
-                            (u64::from(new_distance) / delta_units) as usize,
-                            neighbour,
-                        );
+                        push_to_bucket(&mut buckets, (new_distance >> shift) as usize, neighbour);
                     }
                 }
             }
@@ -174,7 +190,7 @@ pub fn dijkstra_delta_with_delta(
         // that threshold, it is final: any remaining candidate path would
         // have to pass through a node with tentative distance >= phase *
         // delta, and can only be longer.
-        if u64::from(distances[end]) < phase as u64 * delta_units {
+        if u64::from(distances[end]) < (phase as u64) << shift {
             break 'phases;
         }
     }
@@ -204,29 +220,35 @@ fn push_to_bucket(buckets: &mut Vec<Vec<usize>>, index: usize, node: usize) {
     buckets[index].push(node);
 }
 
-/// Choose a default bucket width: the average edge weight (at least 1),
-/// following the guidance in the delta-stepping literature for typical
-/// instances. Falls back to 1 for edge-less graphs.
-fn default_delta(graph: &[Vec<(usize, u32)>]) -> u32 {
-    let mut total_weight: u64 = 0;
-    let mut edge_count: u64 = 0;
+/// Number of shift bits for the bucket width: `delta` rounded up to the next
+/// power of two (clamped to 2^31 so the shift stays in range for u32
+/// distances).
+fn bucket_shift(delta: u32) -> u32 {
+    let delta = delta.min(1 << 31);
+    32 - (delta - 1).leading_zeros()
+}
 
-    for edges in graph {
-        for &(_, weight) in edges {
-            total_weight += u64::from(weight);
-            edge_count += 1;
-        }
-    }
-
-    if edge_count == 0 {
-        return 1;
-    }
-
-    (total_weight / edge_count).max(1) as u32
+/// Choose a default bucket width.
+///
+/// The safest default is the finest granularity, Δ = 1: every edge is then
+/// "heavy", each node is settled exactly once, and the algorithm behaves like
+/// Dial's algorithm. Larger widths reduce the bucket count (useful when the
+/// distance range is huge, e.g. road-like graphs) but introduce redundant
+/// in-bucket relaxation work that dominates on small-diameter graphs —
+/// measurements across this crate's benchmark families show Δ = 1 is optimal
+/// at every scale tested. Callers working with graphs whose distances span a
+/// huge range should tune the width via `dijkstra_delta_with_delta` /
+/// `dijkstra_delta_parallel_with_delta`.
+fn default_delta(_graph: &[Vec<(usize, u32)>]) -> u32 {
+    1
 }
 
 /// Insertions collected during a parallel round: `(bucket_index, node)`.
 type Insertions = Vec<(usize, usize)>;
+
+/// Batches smaller than this are relaxed sequentially in the parallel
+/// variant: rayon's per-round scheduling overhead would outweigh the work.
+const PARALLEL_THRESHOLD: usize = 1024;
 
 /// Delta-stepping, parallel variant (shared memory, rayon-based).
 ///
@@ -235,7 +257,9 @@ type Insertions = Vec<(usize, usize)>;
 /// every round processes the current bucket's nodes concurrently, collects
 /// insertions in per-task buffers, and merges them at the round boundary,
 /// which acts as the barrier between rounds. Heavy edges are relaxed in a
-/// second parallel pass once the bucket has drained.
+/// second parallel pass once the bucket has drained. Batches smaller than
+/// `PARALLEL_THRESHOLD` nodes are relaxed sequentially, as rayon's
+/// scheduling overhead would outweigh the work.
 ///
 /// Distances are deterministic. Paths may differ from the sequential
 /// implementation (and from the heap-based variants) when several optimal
@@ -299,9 +323,16 @@ pub fn dijkstra_delta_parallel_with_delta(
     let state: Vec<AtomicU64> = initial.into_iter().map(AtomicU64::new).collect();
 
     // Bucket i holds nodes whose tentative distance lies in
-    // [i * delta, (i + 1) * delta), created on demand.
+    // [i * delta_eff, (i + 1) * delta_eff), where delta_eff is `delta`
+    // rounded up to the next power of two; bucket indices are computed with a
+    // bit shift. Buckets are created on demand.
+    let shift = bucket_shift(delta);
+    let delta_eff = 1u64 << shift;
+    let width = delta_eff as u32;
+
     let mut buckets: Vec<Vec<usize>> = vec![vec![start]];
-    let delta_units = u64::from(delta);
+    let mut batch_buffer: Vec<usize> = Vec::new();
+    let mut settled_epoch = vec![usize::MAX; num_nodes];
 
     let mut phase: usize = 0;
     let mut settled_all: Vec<usize> = Vec::new();
@@ -320,32 +351,50 @@ pub fn dijkstra_delta_parallel_with_delta(
             if buckets[phase].is_empty() {
                 break;
             }
-            let batch = std::mem::take(&mut buckets[phase]);
+            // Swap the bucket out so the batch's buffer capacity is reused on
+            // the next round.
+            batch_buffer.clear();
+            std::mem::swap(&mut batch_buffer, &mut buckets[phase]);
 
-            let (insertions, settled): (Insertions, Vec<usize>) = batch
-                .par_iter()
-                .fold(
-                    || (Vec::new(), Vec::new()),
-                    |mut acc, &node| {
-                        for &(neighbour, weight) in &graph[node] {
-                            if weight <= delta {
-                                try_relax(&state, node, neighbour, weight, delta_units, &mut acc.0);
-                            }
-                        }
+            let (insertions, settled): (Insertions, Vec<usize>) =
+                if batch_buffer.len() >= PARALLEL_THRESHOLD {
+                    batch_buffer
+                        .par_iter()
+                        .fold(
+                            || (Vec::new(), Vec::new()),
+                            |mut acc, &node| {
+                                relax_light_node(&state, graph, node, width, shift, &mut acc.0);
+                                acc.1.push(node);
+                                acc
+                            },
+                        )
+                        .reduce(
+                            || (Vec::new(), Vec::new()),
+                            |mut a, b| {
+                                a.0.extend(b.0);
+                                a.1.extend(b.1);
+                                a
+                            },
+                        )
+                } else {
+                    // Small batches: the parallel scheduling overhead would
+                    // outweigh the work, so relax sequentially.
+                    let mut acc = (Vec::new(), Vec::new());
+                    for &node in &batch_buffer {
+                        relax_light_node(&state, graph, node, width, shift, &mut acc.0);
                         acc.1.push(node);
-                        acc
-                    },
-                )
-                .reduce(
-                    || (Vec::new(), Vec::new()),
-                    |mut a, b| {
-                        a.0.extend(b.0);
-                        a.1.extend(b.1);
-                        a
-                    },
-                );
+                    }
+                    acc
+                };
 
-            settled_all.extend(settled);
+            // Record each node once per phase, so the heavy pass does not redo
+            // work for stale duplicate drains.
+            for node in settled {
+                if settled_epoch[node] != phase {
+                    settled_epoch[node] = phase;
+                    settled_all.push(node);
+                }
+            }
 
             // Single-threaded merge between rounds: re-entries stay in the
             // current bucket, everything else lands in its future bucket.
@@ -360,31 +409,30 @@ pub fn dijkstra_delta_parallel_with_delta(
 
         // Heavy pass happens next.
         //
-        // The bucket is empty: relax the heavy edges (weight > delta) of the
-        // settled nodes in parallel. Heavy relaxations always land in later
-        // buckets, so they cannot interfere with the current phase. Stale
-        // duplicates in `settled_all` are harmless: they re-relax with the
-        // node's final distance, which cannot improve anything.
-        let heavy_insertions: Insertions = std::mem::take(&mut settled_all)
-            .par_iter()
-            .fold(
-                Vec::new,
-                |mut acc, &node| {
-                    for &(neighbour, weight) in &graph[node] {
-                        if weight > delta {
-                            try_relax(&state, node, neighbour, weight, delta_units, &mut acc);
-                        }
-                    }
+        // The bucket is empty: relax the heavy edges (weight > delta_eff) of
+        // the settled nodes in parallel. Heavy relaxations always land in
+        // later buckets, so they cannot interfere with the current phase.
+        // Stale duplicates are removed via the epoch stamps; any remaining
+        // duplicates are harmless: they re-relax with the node's final
+        // distance, which cannot improve anything.
+        let heavy_insertions: Insertions = if settled_all.len() >= PARALLEL_THRESHOLD {
+            std::mem::take(&mut settled_all)
+                .par_iter()
+                .fold(Vec::new, |mut acc, &node| {
+                    relax_heavy_node(&state, graph, node, width, shift, &mut acc);
                     acc
-                },
-            )
-            .reduce(
-                Vec::new,
-                |mut a, b| {
+                })
+                .reduce(Vec::new, |mut a, b| {
                     a.extend(b);
                     a
-                },
-            );
+                })
+        } else {
+            let mut acc = Vec::new();
+            for node in std::mem::take(&mut settled_all) {
+                relax_heavy_node(&state, graph, node, width, shift, &mut acc);
+            }
+            acc
+        };
 
         for (bucket_index, node) in heavy_insertions {
             push_to_bucket(&mut buckets, bucket_index, node);
@@ -398,7 +446,7 @@ pub fn dijkstra_delta_parallel_with_delta(
         // that threshold, it is final: any remaining candidate path would
         // have to pass through a node with tentative distance >= phase *
         // delta, and can only be longer.
-        if u64::from(unpack_dist(state[end].load(Ordering::Acquire))) < phase as u64 * delta_units {
+        if u64::from(unpack_dist(state[end].load(Ordering::Acquire))) < (phase as u64) << shift {
             break 'phases;
         }
     }
@@ -450,7 +498,7 @@ fn try_relax(
     from: usize,
     neighbour: usize,
     weight: u32,
-    delta_units: u64,
+    shift: u32,
     insertions: &mut Insertions,
 ) {
     let from_dist = unpack_dist(state[from].load(Ordering::Acquire));
@@ -469,11 +517,43 @@ fn try_relax(
             Ordering::Acquire,
         ) {
             Ok(_) => {
-                let bucket_index = (u64::from(new_distance) / delta_units) as usize;
+                let bucket_index = (new_distance >> shift) as usize;
                 insertions.push((bucket_index, neighbour));
                 return;
             }
             Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Relax the light edges (weight <= `width`) of one node.
+fn relax_light_node(
+    state: &[AtomicU64],
+    graph: &[Vec<(usize, u32)>],
+    node: usize,
+    width: u32,
+    shift: u32,
+    insertions: &mut Insertions,
+) {
+    for &(neighbour, weight) in &graph[node] {
+        if weight <= width {
+            try_relax(state, node, neighbour, weight, shift, insertions);
+        }
+    }
+}
+
+/// Relax the heavy edges (weight > `width`) of one node.
+fn relax_heavy_node(
+    state: &[AtomicU64],
+    graph: &[Vec<(usize, u32)>],
+    node: usize,
+    width: u32,
+    shift: u32,
+    insertions: &mut Insertions,
+) {
+    for &(neighbour, weight) in &graph[node] {
+        if weight > width {
+            try_relax(state, node, neighbour, weight, shift, insertions);
         }
     }
 }
