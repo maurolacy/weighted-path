@@ -6,12 +6,11 @@ use std::io::{self, BufRead, BufReader};
 use std::process;
 
 use weighted_path::dijkstra::{
-    dijkstra_binary, dijkstra_dial, dijkstra_delta, dijkstra_delta_parallel,
-    dijkstra_fibonacci, dijkstra_fibonacci_unsafe, dijkstra_pairing, dijkstra_radix,
-    find_shortest_path, find_shortest_path_dial, find_shortest_path_delta,
-    find_shortest_path_delta_parallel, find_shortest_path_fibonacci,
-    find_shortest_path_fibonacci_unsafe, find_shortest_path_pairing, find_shortest_path_radix,
-    parse_graph,
+    dijkstra_binary, dijkstra_delta, dijkstra_delta_parallel, dijkstra_dial, dijkstra_fibonacci,
+    dijkstra_fibonacci_unsafe, dijkstra_pairing, dijkstra_radix, find_shortest_path,
+    find_shortest_path_delta, find_shortest_path_delta_parallel, find_shortest_path_dial,
+    find_shortest_path_fibonacci, find_shortest_path_fibonacci_unsafe, find_shortest_path_pairing,
+    find_shortest_path_radix, parse_graph,
 };
 
 fn main() {
