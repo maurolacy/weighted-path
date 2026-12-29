@@ -146,6 +146,7 @@ fn delta_core(
         // distances, so the batches are repeated.
         settled_buffer.clear();
         let mut cascades: usize = 0;
+        let relax_light = width > 1;
 
         while !buckets[phase].is_empty() {
             // Swap the bucket out so the batch's buffer capacity is reused
@@ -163,26 +164,31 @@ fn delta_core(
                     settled_buffer.push(node);
                 }
 
-                // Relax light edges (weight <= delta_eff). Improvements always
+                // Relax light edges (weight < delta_eff). Improvements always
                 // land in the current bucket or a later one, never behind it.
-                for &(neighbour, weight) in &graph[node] {
-                    if weight <= width {
-                        let new_distance = node_distance + weight;
-                        if new_distance < distances[neighbour] {
-                            distances[neighbour] = new_distance;
-                            previous[neighbour] = Some(node);
-                            let index = (new_distance >> shift) as usize;
-                            if index == phase {
-                                cascades += 1;
+                // When the width is 1 no edge can be light, so the scan is
+                // skipped entirely (weight-1 edges fall to the heavy pass,
+                // which relaxes them with the same final distances).
+                if relax_light {
+                    for &(neighbour, weight) in &graph[node] {
+                        if weight < width {
+                            let new_distance = node_distance + weight;
+                            if new_distance < distances[neighbour] {
+                                distances[neighbour] = new_distance;
+                                previous[neighbour] = Some(node);
+                                let index = (new_distance >> shift) as usize;
+                                if index == phase {
+                                    cascades += 1;
+                                }
+                                push_to_bucket(&mut buckets, index, neighbour);
                             }
-                            push_to_bucket(&mut buckets, index, neighbour);
                         }
                     }
                 }
             }
         }
 
-        // The bucket is empty: relax the heavy edges (weight > delta_eff) of
+        // The bucket is empty: relax the heavy edges (weight >= delta_eff) of
         // the settled nodes. Heavy relaxations always land in later buckets,
         // so they cannot interfere with the current phase. Stale duplicates
         // are removed via the epoch stamps; any remaining duplicates are
@@ -192,7 +198,7 @@ fn delta_core(
             let node_distance = distances[node];
 
             for &(neighbour, weight) in &graph[node] {
-                if weight > width {
+                if weight >= width {
                     let new_distance = node_distance + weight;
                     if new_distance < distances[neighbour] {
                         distances[neighbour] = new_distance;
@@ -509,6 +515,7 @@ fn delta_parallel_core(
         // and the fold/reduce boundary acts as the barrier between rounds.
         let mut cascades: usize = 0;
         let mut phase_settled: usize = 0;
+        let relax_light = width > 1;
         loop {
             if buckets[phase].is_empty() {
                 break;
@@ -525,7 +532,9 @@ fn delta_parallel_core(
                         .fold(
                             || (Vec::new(), Vec::new()),
                             |mut acc, &node| {
-                                relax_light_node(&state, graph, node, width, shift, &mut acc.0);
+                                if relax_light {
+                                    relax_light_node(&state, graph, node, width, shift, &mut acc.0);
+                                }
                                 acc.1.push(node);
                                 acc
                             },
@@ -543,7 +552,9 @@ fn delta_parallel_core(
                     // outweigh the work, so relax sequentially.
                     let mut acc = (Vec::new(), Vec::new());
                     for &node in &batch_buffer {
-                        relax_light_node(&state, graph, node, width, shift, &mut acc.0);
+                        if relax_light {
+                            relax_light_node(&state, graph, node, width, shift, &mut acc.0);
+                        }
                         acc.1.push(node);
                     }
                     acc
@@ -715,7 +726,7 @@ fn try_relax(
     }
 }
 
-/// Relax the light edges (weight <= `width`) of one node.
+/// Relax the light edges (weight < `width`) of one node.
 fn relax_light_node(
     state: &[AtomicU64],
     graph: &[Vec<(usize, u32)>],
@@ -725,13 +736,13 @@ fn relax_light_node(
     insertions: &mut Insertions,
 ) {
     for &(neighbour, weight) in &graph[node] {
-        if weight <= width {
+        if weight < width {
             try_relax(state, node, neighbour, weight, shift, insertions);
         }
     }
 }
 
-/// Relax the heavy edges (weight > `width`) of one node.
+/// Relax the heavy edges (weight >= `width`) of one node.
 fn relax_heavy_node(
     state: &[AtomicU64],
     graph: &[Vec<(usize, u32)>],
@@ -741,7 +752,7 @@ fn relax_heavy_node(
     insertions: &mut Insertions,
 ) {
     for &(neighbour, weight) in &graph[node] {
-        if weight > width {
+        if weight >= width {
             try_relax(state, node, neighbour, weight, shift, insertions);
         }
     }
