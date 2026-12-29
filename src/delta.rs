@@ -6,6 +6,7 @@
 //! provides both a sequential baseline and a shared-memory parallel variant
 //! built on rayon.
 
+use crate::dijkstra::find_shortest_path_with;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,7 +36,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// # Example
 ///
 /// ```
-/// use weighted_path::dijkstra::dijkstra_delta;
+/// use weighted_path::delta::dijkstra_delta;
 ///
 /// // Build adjacency list: graph[u] contains (v, weight) edges
 /// let graph = vec![
@@ -74,7 +75,7 @@ pub fn dijkstra_delta(
 /// # Example
 ///
 /// ```
-/// use weighted_path::dijkstra::dijkstra_delta_with_delta;
+/// use weighted_path::delta::dijkstra_delta_with_delta;
 ///
 /// let graph = vec![vec![(1, 3)], vec![(2, 4)], vec![]];
 ///
@@ -425,7 +426,7 @@ const PARALLEL_THRESHOLD: usize = 1024;
 /// # Example
 ///
 /// ```
-/// use weighted_path::dijkstra::dijkstra_delta_parallel;
+/// use weighted_path::delta::dijkstra_delta_parallel;
 ///
 /// // Build adjacency list: graph[u] contains (v, weight) edges
 /// let graph = vec![
@@ -756,6 +757,21 @@ fn relax_heavy_node(
             try_relax(state, node, neighbour, weight, shift, insertions);
         }
     }
+}
+
+/// Find the shortest path using Delta-stepping (bucket-based).
+///
+/// Convenience wrapper: parses the graph from lines (undirected by default
+/// convention, as in the Dijkstra helpers) and runs [`dijkstra_delta`].
+pub fn find_shortest_path_delta(lines: Vec<&str>) -> Result<(String, Option<u32>), String> {
+    find_shortest_path_with(lines, true, dijkstra_delta)
+}
+
+/// Find the shortest path using parallel Delta-stepping (rayon-based).
+pub fn find_shortest_path_delta_parallel(
+    lines: Vec<&str>,
+) -> Result<(String, Option<u32>), String> {
+    find_shortest_path_with(lines, true, dijkstra_delta_parallel)
 }
 
 #[cfg(test)]

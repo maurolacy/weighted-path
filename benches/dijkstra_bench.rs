@@ -1,9 +1,9 @@
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use std::fs;
+use weighted_path::delta::{dijkstra_delta, dijkstra_delta_parallel};
 use weighted_path::dijkstra::{
-    dijkstra_binary, dijkstra_delta, dijkstra_delta_parallel, dijkstra_dial, dijkstra_fibonacci,
-    dijkstra_fibonacci_unsafe, dijkstra_pairing, dijkstra_radix, find_shortest_path,
-    find_shortest_path_directed, parse_graph,
+    dijkstra_binary, dijkstra_dial, dijkstra_fibonacci, dijkstra_fibonacci_unsafe,
+    dijkstra_pairing, dijkstra_radix, find_shortest_path, find_shortest_path_directed, parse_graph,
 };
 
 fn generate_test_graph(num_nodes: usize, edge_density: f64, directed: bool) -> Vec<String> {

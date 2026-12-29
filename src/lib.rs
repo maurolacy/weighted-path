@@ -1,3 +1,4 @@
+pub mod delta;
 pub mod dijkstra;
 
 pub mod dial;

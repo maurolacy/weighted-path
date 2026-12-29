@@ -52,11 +52,8 @@
 //! // Dial's algorithm (optimal for small integer weights)
 //! let (path, distance) = dijkstra::find_shortest_path_dial(lines.clone())?;
 //!
-//! // Delta-stepping (bucket-based, parallelisable)
-//! let (path, distance) = dijkstra::find_shortest_path_delta(lines.clone())?;
-//!
-//! // Parallel Delta-stepping (shared-memory, rayon-based)
-//! let (path, distance) = dijkstra::find_shortest_path_delta_parallel(lines.clone())?;
+//! // Delta-stepping (bucket-based, parallelisable) lives in its own module:
+//! let (path, distance) = weighted_path::delta::find_shortest_path_delta(lines.clone())?;
 //! # Ok::<(), String>(())
 //! ```
 //!
@@ -134,7 +131,6 @@
 //! ```
 
 pub mod binary;
-pub mod delta;
 pub mod dial;
 pub mod fib;
 pub mod fib_unsafe;
@@ -147,10 +143,6 @@ use std::collections::HashMap;
 use heap_trait::PriorityQueue;
 
 pub use binary::dijkstra_binary;
-pub use delta::{
-    dijkstra_delta, dijkstra_delta_parallel, dijkstra_delta_parallel_with_delta,
-    dijkstra_delta_with_delta,
-};
 pub use dial::dijkstra_dial;
 pub use fib::dijkstra_fibonacci;
 pub use fib_unsafe::dijkstra_fibonacci_unsafe;
@@ -329,8 +321,9 @@ pub fn parse_graph<'a>(
 /// - `dijkstra_fibonacci_unsafe` - Unsafe Fibonacci heap
 /// - `dijkstra_pairing` - Pairing heap
 /// - `dijkstra_radix` - Radix heap
-/// - `dijkstra_delta` - Delta-stepping (bucket-based)
-/// - `dijkstra_delta_parallel` - Parallel Delta-stepping (rayon-based)
+///
+/// Delta-stepping is a shortest-path algorithm in its own right rather than a
+/// Dijkstra heap variant; it lives in the crate-level [`crate::delta`] module.
 ///
 /// # Example
 ///
@@ -432,7 +425,7 @@ pub fn dijkstra<Q: PriorityQueue>(
     (path, Some(distances[end]))
 }
 
-fn find_shortest_path_with(
+pub(crate) fn find_shortest_path_with(
     lines: Vec<&str>,
     bidirectional: bool,
     dijkstra_impl: DijkstraFn,
@@ -521,18 +514,6 @@ pub fn find_shortest_path_radix(lines: Vec<&str>) -> Result<(String, Option<u32>
 /// Find the shortest path using Dial's algorithm (bucket-based Dijkstra).
 pub fn find_shortest_path_dial(lines: Vec<&str>) -> Result<(String, Option<u32>), String> {
     find_shortest_path_with(lines, true, dijkstra_dial)
-}
-
-/// Find the shortest path using Delta-stepping (bucket-based Dijkstra).
-pub fn find_shortest_path_delta(lines: Vec<&str>) -> Result<(String, Option<u32>), String> {
-    find_shortest_path_with(lines, true, dijkstra_delta)
-}
-
-/// Find the shortest path using parallel Delta-stepping (rayon-based).
-pub fn find_shortest_path_delta_parallel(
-    lines: Vec<&str>,
-) -> Result<(String, Option<u32>), String> {
-    find_shortest_path_with(lines, true, dijkstra_delta_parallel)
 }
 
 #[allow(clippy::doc_overindented_list_items)]

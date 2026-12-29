@@ -6,10 +6,8 @@
 //! Usage: cargo run --release --example delta_sweep -- <graph.txt> [...]
 
 use std::time::Instant;
-use weighted_path::dijkstra::{
-    dijkstra_binary, dijkstra_delta, dijkstra_delta_parallel, dijkstra_delta_with_delta,
-    dijkstra_dial, parse_graph,
-};
+use weighted_path::delta::{dijkstra_delta, dijkstra_delta_parallel, dijkstra_delta_with_delta};
+use weighted_path::dijkstra::{dijkstra_binary, dijkstra_dial, parse_graph};
 
 /// Run `f` `reps` times, return the best time in µs (least noise).
 fn best_us<F: FnMut()>(mut f: F, reps: usize) -> f64 {
