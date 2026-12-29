@@ -12,7 +12,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-weighted_path = "0.6"
+weighted_path = "0.7"
 ```
 
 ### Basic Example
@@ -41,6 +41,7 @@ println!("Path: {}, Distance: {:?}", path, distance);
 ### Using Different Heap Implementations
 
 ```rust
+use weighted_path::delta;
 use weighted_path::dijkstra;
 
 let lines = vec![/* ... */];
@@ -63,11 +64,12 @@ let (path, distance) = dijkstra::find_shortest_path_radix(lines.clone())?;
 // Dial's algorithm (optimal for small integer weights)
 let (path, distance) = dijkstra::find_shortest_path_dial(lines.clone())?;
 
-// Delta-stepping (bucket-based, parallelisable)
-let (path, distance) = dijkstra::find_shortest_path_delta(lines.clone())?;
+// Delta-stepping (bucket-based, parallelisable; its own module — it is a
+// shortest-path algorithm in its own right rather than a Dijkstra heap variant)
+let (path, distance) = delta::find_shortest_path_delta(lines.clone())?;
 
 // Parallel Delta-stepping (shared-memory, rayon-based)
-let (path, distance) = dijkstra::find_shortest_path_delta_parallel(lines.clone())?;
+let (path, distance) = delta::find_shortest_path_delta_parallel(lines.clone())?;
 ```
 
 ### Parsing and Using the Low-Level API
@@ -216,8 +218,8 @@ weighted_path [--heap <binary|bin|fib|fib-unsafe|pairing|pair|radix|dial|delta|d
 - `pairing` / `pair`: Pairing heap (`dijkstra_pairing`).
 - `radix`: Radix heap (`dijkstra_radix`).
 - `dial`: Dial's algorithm (`dijkstra_dial`, bucket-based).
-- `delta`: Delta-stepping (`dijkstra_delta`, bucket-based).
-- `delta-par`: Parallel Delta-stepping (`dijkstra_delta_parallel`, rayon-based).
+- `delta`: Delta-stepping (`delta::dijkstra_delta`, bucket-based).
+- `delta-par`: Parallel Delta-stepping (`delta::dijkstra_delta_parallel`, rayon-based).
 
 Examples:
 
@@ -351,7 +353,7 @@ A graph generator utility is included to create large graphs for benchmarking.
 **Graph Generator Usage:**
 
 ```bash
-cargo run --bin generate_graph <num_nodes> [edge_density] [output_file] [--directed] [--max-weight <W>]
+cargo run --bin generate_graph <num_nodes> [edge_density] [output_file] [--directed] [--max-weight <W>] [--seed <S>]
 ```
 
 - `num_nodes`: Number of nodes in the graph (required).
@@ -360,6 +362,8 @@ cargo run --bin generate_graph <num_nodes> [edge_density] [output_file] [--direc
 - `--directed`: Generate a directed graph (default: undirected/bidirectional).
 - `--max-weight <W>`: Upper bound for edge weights, 1..=W (default: 100). Use
   large values to exercise graph families with huge distance ranges.
+- `--seed <S>`: Seed the RNG for byte-for-byte reproducible output (default:
+  random). Useful for reproducing benchmark runs and pathological cases.
 
 **Examples:**
 
@@ -382,15 +386,48 @@ cargo run --bin generate_graph 500 0.1 directed_graph.txt --directed
 ### Running Benchmarks
 
 ```bash
-# Run all benchmarks
+# Run all benchmarks (long: expect ~1 h)
 cargo bench --bench dijkstra_bench
 
-# Run reference benchmark (quick performance check)
+# Run one group (a regex matched against benchmark IDs, e.g. "group/param/impl")
 cargo bench --bench dijkstra_bench -- reference
 
-# Run specific benchmark group
-cargo bench --bench dijkstra_bench -- dijkstra_algorithm
+# Run only some implementations within a group
+cargo bench --bench dijkstra_bench -- '^reference/delta/'
+cargo bench --bench dijkstra_bench -- '^reference/dial/'
+
+# Quick pass with a smaller sample size and shorter warm-up
+cargo bench --bench dijkstra_bench -- reference --sample-size 10 --warm-up-time 0.5
+
+# List all benchmark IDs without running them
+cargo bench --bench dijkstra_bench -- --list
+
+# Record a baseline, then compare later runs against it
+cargo bench --bench dijkstra_bench -- reference --save-baseline v0.7.0
+cargo bench --bench dijkstra_bench -- reference --baseline v0.7.0
 ```
+
+Groups (rough per-group cost, on a recent laptop):
+
+- `reference` (~2 min): fixed-seed 500/1000-node graphs, all implementations —
+  the quick, stable health check.
+- `randomized` (~5 min): freshly generated random-seed graphs at 2k and
+  5k nodes, all implementations. Each run exercises *different* instances,
+  which helps surface worst cases; the seed is printed on every run, so an
+  interesting result can be reproduced exactly with
+  `generate_graph --seed <S>` and analysed with the `delta_sweep` example.
+  Implementations are cross-checked against the binary heap on every random
+  instance.
+- `dijkstra_algorithm` (~15 min): end-to-end (parse + solve) at 10–2000 nodes.
+- `edge_density`, `directed_vs_undirected`, `directed_graphs`: density and
+  directionality studies.
+- `heap_comparison`, `fibonacci_heap_comparison`: full heap-vs-heap matrices,
+  including distance cross-checks between implementations.
+
+Baseline comparisons (`--baseline`) are only apples-to-apples for groups with
+fixed inputs (`reference`, `heap_comparison`, …); `randomized` numbers
+vary per run by design, so investigate outliers via the logged seed instead.
+Results, including HTML reports, are written to `target/criterion/`.
 
 The benchmarks test:
 
@@ -400,6 +437,13 @@ The benchmarks test:
 - **Directed vs Undirected graphs** comparison: Same graph structure tested with `bidirectional=true` (undirected) and `bidirectional=false` (directed) for fair comparison.
 - **Directed graph performance** across different sizes (100, 500, 1000 nodes).
 - **Real-world graph performance** using actual test files.
+- **Randomised graphs** (`randomized` group): freshly generated
+  random-seed graphs at 2k and 5k nodes — the scales where the parallel
+  Delta-stepping variant starts to shine. Different instances on every run
+  help surface worst cases; the seed is printed on each run so an interesting
+  result can be reproduced exactly with `generate_graph --seed`. Every
+  implementation is also cross-checked against the binary heap on each random
+  instance, making every run a randomized correctness test as well.
 
 Benchmark results are saved in `target/criterion/` and include HTML reports with detailed statistics and graphs.
 
@@ -423,8 +467,8 @@ The current implementation uses:
 - **Pairing heap** (`dijkstra_pairing`): Simpler than Fibonacci, often faster in practice.
 - **Radix heap** (`dijkstra_radix`): Specialized for non-decreasing integer keys, excellent for Dijkstra's algorithm.
 - **Dial's algorithm** (`dijkstra_dial`): Bucket-based algorithm optimised for small integer edge weights (1..=100). Very efficient for dense graphs.
-- **Delta-stepping** (`dijkstra_delta`): Bucket-based variant (Meyer & Sanders, 2003) that splits edges into light (weight < Δ) and heavy (weight ≥ Δ) classes. The bucket structure is what makes Dijkstra amenable to parallelisation. The bucket width **adapts dynamically** during the run: it starts at the finest granularity (Δ = 1 — Dial-like behaviour, optimal for small-diameter graphs) and doubles when phases pass with little work (huge distance ranges) or halves on excessive in-bucket cascades. A fixed width can be pinned via `dijkstra_delta_with_delta`.
-- **Parallel Delta-stepping** (`dijkstra_delta_parallel`): Shared-memory parallel variant on rayon. The current bucket is drained in parallel *rounds* (lock-free CAS relaxation on packed `(distance, predecessor)` atomic words, per-task insertion buffers merged at the round boundary, which acts as the barrier); heavy edges are relaxed in a second parallel pass. Batches below a size threshold are relaxed sequentially. Distances are deterministic; paths may differ from the sequential variant on ties. The width adapts like the sequential variant (or is pinned via `dijkstra_delta_parallel_with_delta`).
+- **Delta-stepping** (`delta::dijkstra_delta`): Bucket-based variant (Meyer & Sanders, 2003) that splits edges into light (weight < Δ) and heavy (weight ≥ Δ) classes. The bucket structure is what makes Dijkstra amenable to parallelisation. The bucket width **adapts dynamically** during the run: it starts at the finest granularity (Δ = 1 — Dial-like behaviour, optimal for small-diameter graphs) and doubles when phases pass with little work (huge distance ranges) or halves on excessive in-bucket cascades. A fixed width can be pinned via `delta::dijkstra_delta_with_delta`.
+- **Parallel Delta-stepping** (`delta::dijkstra_delta_parallel`): Shared-memory parallel variant on rayon. The current bucket is drained in parallel *rounds* (lock-free CAS relaxation on packed `(distance, predecessor)` atomic words, per-task insertion buffers merged at the round boundary, which acts as the barrier); heavy edges are relaxed in a second parallel pass. Batches below a size threshold are relaxed sequentially. Distances are deterministic; paths may differ from the sequential variant on ties. The width adapts like the sequential variant (or is pinned via `delta::dijkstra_delta_parallel_with_delta`).
 
 **Complexity:**
 
@@ -501,7 +545,11 @@ breakdowns.
   - `heap.rs`: radix heap (`RadixHeap`, `RadixHandle`).
 - `src/dial/`: Dial's algorithm implementation.
   - `heap.rs`: bucket-based heap (`DialHeap`, `DialHandle`).
-- `src/dijkstra/delta.rs`: Delta-stepping implementations — sequential (`dijkstra_delta`, `dijkstra_delta_with_delta`) and parallel (`dijkstra_delta_parallel`, `dijkstra_delta_parallel_with_delta`, rayon-based).
+- `src/delta.rs`: Delta-stepping — a shortest-path algorithm in its own right
+  rather than a Dijkstra heap variant. Sequential (`dijkstra_delta`,
+  `dijkstra_delta_with_delta`) and parallel (`dijkstra_delta_parallel`,
+  `dijkstra_delta_parallel_with_delta`, rayon-based) implementations, plus the
+  `find_shortest_path_delta*` helpers.
 
 **Architecture:**
 
