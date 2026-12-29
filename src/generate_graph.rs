@@ -6,12 +6,13 @@ fn main() {
 
     if args.len() < 2 {
         eprintln!(
-            "Usage: generate_graph <num_nodes> [edge_density] [output_file] [--directed] [--max-weight <W>]"
+            "Usage: generate_graph <num_nodes> [edge_density] [output_file] [--directed] [--min-weight <W>] [--max-weight <W>]"
         );
         eprintln!("  num_nodes: Number of nodes in the graph (required)");
         eprintln!("  edge_density: Probability of edge between nodes (0.0-1.0, default: 0.1)");
         eprintln!("  output_file: Output file path (default: stdout)");
         eprintln!("  --directed: Generate directed graph (default: undirected/bidirectional)");
+        eprintln!("  --min-weight <W>: Lower bound for edge weights (default: 1)");
         eprintln!("  --max-weight <W>: Upper bound for edge weights, 1..=W (default: 100)");
         eprintln!(
             "  --seed <S>: Seed for the RNG (default: random); makes the output reproducible"
@@ -34,6 +35,22 @@ fn main() {
         .map(|s| s.parse().expect("Max weight must be a positive integer"))
         .unwrap_or(100);
 
+    // Parse the optional --min-weight flag (value follows the flag)
+    let min_weight: u32 = args
+        .iter()
+        .position(|arg| arg == "--min-weight")
+        .and_then(|pos| args.get(pos + 1))
+        .map(|s| {
+            s.parse()
+                .expect("Min weight must be a non-negative integer")
+        })
+        .unwrap_or(1);
+
+    if min_weight > max_weight {
+        eprintln!("Error: --min-weight ({min_weight}) must not exceed --max-weight ({max_weight})");
+        std::process::exit(1);
+    }
+
     // Parse the optional --seed flag (value follows the flag)
     let seed: Option<u64> = args
         .iter()
@@ -47,7 +64,11 @@ fn main() {
         .iter()
         .skip(2)
         .filter(|arg| {
-            if *arg == "--directed" || *arg == "--max-weight" || *arg == "--seed" {
+            if *arg == "--directed"
+                || *arg == "--max-weight"
+                || *arg == "--seed"
+                || *arg == "--min-weight"
+            {
                 skip_next = *arg != "--directed";
                 return false;
             }
@@ -101,7 +122,7 @@ fn main() {
         for i in 0..num_nodes {
             for j in 0..num_nodes {
                 if i != j && rng.f64() < edge_density {
-                    let weight = rng.u32(1..=max_weight);
+                    let weight = rng.u32(min_weight..=max_weight);
                     writeln!(output, "Node{}|Node{}|{}", i, j, weight).unwrap();
                     edge_count += 1;
                 }
@@ -113,7 +134,7 @@ fn main() {
         for i in 0..num_nodes {
             for j in (i + 1)..num_nodes {
                 if rng.f64() < edge_density {
-                    let weight = rng.u32(1..=max_weight);
+                    let weight = rng.u32(min_weight..=max_weight);
                     writeln!(output, "Node{}|Node{}|{}", i, j, weight).unwrap();
                     edge_count += 1;
                 }
