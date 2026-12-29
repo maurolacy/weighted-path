@@ -351,13 +351,15 @@ A graph generator utility is included to create large graphs for benchmarking.
 **Graph Generator Usage:**
 
 ```bash
-cargo run --bin generate_graph <num_nodes> [edge_density] [output_file] [--directed]
+cargo run --bin generate_graph <num_nodes> [edge_density] [output_file] [--directed] [--max-weight <W>]
 ```
 
 - `num_nodes`: Number of nodes in the graph (required).
 - `edge_density`: Probability of edge between nodes (0.0-1.0, default: 0.1).
 - `output_file`: Output file path (default: stdout).
 - `--directed`: Generate a directed graph (default: undirected/bidirectional).
+- `--max-weight <W>`: Upper bound for edge weights, 1..=W (default: 100). Use
+  large values to exercise graph families with huge distance ranges.
 
 **Examples:**
 
@@ -421,8 +423,8 @@ The current implementation uses:
 - **Pairing heap** (`dijkstra_pairing`): Simpler than Fibonacci, often faster in practice.
 - **Radix heap** (`dijkstra_radix`): Specialized for non-decreasing integer keys, excellent for Dijkstra's algorithm.
 - **Dial's algorithm** (`dijkstra_dial`): Bucket-based algorithm optimised for small integer edge weights (1..=100). Very efficient for dense graphs.
-- **Delta-stepping** (`dijkstra_delta`): Bucket-based variant (Meyer & Sanders, 2003) that splits edges into light (weight ≤ Δ) and heavy (weight > Δ) classes. The bucket structure is what makes Dijkstra amenable to parallelisation; the sequential implementation chooses Δ automatically as the average edge weight (customisable via `dijkstra_delta_with_delta`).
-- **Parallel Delta-stepping** (`dijkstra_delta_parallel`): Shared-memory parallel variant on rayon. The current bucket is drained in parallel *rounds* (lock-free CAS relaxation on packed `(distance, predecessor)` atomic words, per-task insertion buffers merged at the round boundary, which acts as the barrier); heavy edges are relaxed in a second parallel pass. Distances are deterministic; paths may differ from the sequential variant on ties. Δ is customisable via `dijkstra_delta_parallel_with_delta`.
+- **Delta-stepping** (`dijkstra_delta`): Bucket-based variant (Meyer & Sanders, 2003) that splits edges into light (weight ≤ Δ) and heavy (weight > Δ) classes. The bucket structure is what makes Dijkstra amenable to parallelisation. The bucket width **adapts dynamically** during the run: it starts at the finest granularity (Δ = 1 — Dial-like behaviour, optimal for small-diameter graphs) and doubles when phases pass with little work (huge distance ranges) or halves on excessive in-bucket cascades. A fixed width can be pinned via `dijkstra_delta_with_delta`.
+- **Parallel Delta-stepping** (`dijkstra_delta_parallel`): Shared-memory parallel variant on rayon. The current bucket is drained in parallel *rounds* (lock-free CAS relaxation on packed `(distance, predecessor)` atomic words, per-task insertion buffers merged at the round boundary, which acts as the barrier); heavy edges are relaxed in a second parallel pass. Batches below a size threshold are relaxed sequentially. Distances are deterministic; paths may differ from the sequential variant on ties. The width adapts like the sequential variant (or is pinned via `dijkstra_delta_parallel_with_delta`).
 
 **Complexity:**
 
@@ -440,8 +442,9 @@ The current implementation uses:
 - The unsafe Fibonacci variant is fastest but requires careful memory management.
 - Radix heap is particularly effective when edge weights are bounded integers (as in this implementation, where weights are `u32` in range 1..=100).
 - Dial's algorithm excels with small integer edge weights and dense graphs. Its bucket-based approach avoids priority queue overhead, making it competitive with or faster than advanced heap structures for this use case.
-- Sequential Delta-stepping is only modestly faster than the binary heap on these benchmarks (roughly 1.5–3×): with Δ near the average edge weight, light-edge cascades within a bucket do redundant work when run single-threaded.
-- Parallel Delta-stepping shows a clear scale/density crossover in this benchmark suite: on the sparse 500-node graph it is slightly *slower* than the sequential variant (~0.9×) because per-round parallel overhead dominates the small batches; on the dense 1000-node graph it reaches ~5× the sequential variant (~8× the binary heap). Pick `delta-par` for large, dense graphs; keep `delta` for small ones.
+- Sequential Delta-stepping with the adaptive width sits in the same performance class as Dial's algorithm and the radix heap on the reference graphs: roughly 30× faster than the binary heap on the sparse graph and ~80× on the dense one. The width stays at Δ = 1 on these small-diameter graphs, which measurements show is optimal there; larger fixed widths cause redundant in-bucket cascades that grow super-linearly with scale (the original average-edge-weight default was measured at 20–40× *slower* than the binary heap on 10k–20k-node graphs — the adaptive selector exists to make that failure mode impossible by default).
+- Parallel Delta-stepping matches the sequential variant at small scales (small batches fall back to sequential relaxation) and pulls ahead with scale: on generated graphs of 10k–20k nodes it is ~1.4–1.5× faster than the binary heap and on par with — or slightly ahead of — Dial's algorithm, making it the fastest implementation measured at those scales.
+- The `delta_sweep` example reproduces these comparisons and sweeps the bucket width: `cargo run --release --example delta_sweep -- <graph.txt> [...]`.
 
 For very large graphs (10,000+ nodes), the advanced heap implementations are recommended for best performance.
 
@@ -452,14 +455,19 @@ intended as an order-of-magnitude guide rather than exact guarantees:
 
 | **Graph type**        | **Nodes** | **Density** | **Binary heap (baseline)** | **Fib heap (`fib`)** | **Unsafe Fib heap (`fib-unsafe`)** | **Pairing heap (`pairing`)** | **Radix heap (`radix`)** | **Dial's algorithm (`dial`)** | **Delta-stepping (`delta`)** | **Parallel Delta (`delta-par`)** |
 |-----------------------|-----------|-------------|----------------------------|----------------------|------------------------------------|------------------------------|--------------------------|-------------------------------|------------------------------|----------------------------------|
-| Sparse graph          | 500       | 0.1         | 1×                         | ~5–10× faster        | ~20× faster                        | ~10-15× faster               | ~50-60× faster           | ~50-60× faster                | ~1.5–3× faster               | ~2× faster                       |
-| Dense graph           | 1000      | 0.3         | 1×                         | >30× faster          | >100× faster                       | ~30-35× faster               | ~50× faster              | >150× faster                  | ~1.5–3× faster               | ~8× faster                       |
+| Sparse graph          | 500       | 0.1         | 1×                         | ~5–10× faster        | ~20× faster                        | ~10-15× faster               | ~50-60× faster           | ~50-60× faster                | ~30× faster                  | ~20× faster                      |
+| Dense graph           | 1000      | 0.3         | 1×                         | >30× faster          | >100× faster                       | ~30-35× faster               | ~50× faster              | >150× faster                  | ~80× faster                  | ~55× faster                      |
 
-The Delta-stepping columns were measured in separate benchmark runs and are
-indicative only. Note that the parallel variant's advantage appears only on
-the larger, denser graph: on the sparse 500-node graph it barely matches the
-sequential variant, while on the dense 1000-node graph it is ~5× faster than
-sequential Delta-stepping.
+The Delta-stepping columns were measured with the adaptive bucket width in a
+separate benchmark run and are indicative only. At larger scales the picture
+shifts again: on 10k–20k-node generated graphs the parallel variant is
+~1.4–1.5× faster than the binary heap and on par with Dial's algorithm. And on
+dense graphs with a huge weight range (1..=100k; distances stay modest because
+low-weight paths are abundant) the ordering changes yet again — the binary
+heap was fastest in our sweep. On such edge-dominated inputs Delta-stepping's
+two-pass edge scan (~2× edge visits) is the main handicap; see the
+light/heavy edge pre-partitioning idea in `ROADMAP.md`. There is no universal
+winner; pick per workload and measure.
 
 Exact timings may vary by machine and compiler version; for precise numbers,
 run the benchmarks locally:

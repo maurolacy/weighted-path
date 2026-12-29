@@ -9,9 +9,13 @@ and the project follows Semantic Versioning.
 
 ### Added
 
-- Implement **Delta-stepping** (Meyer & Sanders, 2003) as a sequential baseline:
-  - `dijkstra_delta` with an automatic bucket width (average edge weight, at least 1).
-  - `dijkstra_delta_with_delta` for experimenting with an explicit bucket width.
+- Implement **Delta-stepping** (Meyer & Sanders, 2003):
+  - `dijkstra_delta` with an **adaptive, dynamic bucket width**: starts at the
+    finest granularity (Δ = 1) and doubles when phases pass with little work
+    (sparsely occupied distances, e.g. huge distance ranges) or halves on
+    excessive in-bucket cascades. Widths are powers of two, so re-bucketing is
+    a cheap merge/split of the bucket list.
+  - `dijkstra_delta_with_delta` for a fixed, caller-chosen width.
   - `find_shortest_path_delta` high-level helper.
 - Implement a **parallel Delta-stepping** variant on rayon:
   - `dijkstra_delta_parallel` / `dijkstra_delta_parallel_with_delta` and the
@@ -20,6 +24,7 @@ and the project follows Semantic Versioning.
     relaxation on packed `(distance, predecessor)` atomic words; per-task
     insertion buffers are merged at the round boundary, which acts as the
     barrier between rounds. Heavy edges are relaxed in a second parallel pass.
+    Batches below a size threshold fall back to sequential relaxation.
   - Distances are deterministic; paths may differ from the sequential variant
     on ties.
 - Add `rayon` as the crate's first substantive dependency (for the parallel
@@ -29,9 +34,22 @@ and the project follows Semantic Versioning.
 - Add both Delta-stepping variants to the Criterion reference and
   heap-comparison benchmark groups, including distance cross-checks against
   the other implementations.
-- Extend README with Delta-stepping usage, complexity, performance notes
-  (including the measured sequential-vs-parallel crossover), and benchmark
-  columns.
+- Add a `delta_sweep` analysis example (bucket-width sweep + cross-implementation
+  timings on a given graph) and a `--max-weight <W>` flag to `generate_graph`.
+
+### Changed
+
+- Bucket widths are rounded up to powers of two, so bucket indices are
+  computed with a bit shift instead of a division; batches reuse their buffers
+  across rounds; settled nodes are de-duplicated per phase via epoch stamps.
+
+### Fixed
+
+- The initial average-edge-width default for Delta-stepping was pathological at
+  scale: on 10k–20k-node generated graphs it ran 20–40× slower than the binary
+  heap (in-bucket light-edge cascades grow super-linearly on small-diameter
+  graphs). The adaptive width eliminates this failure mode: it stays at Δ = 1
+  where that is optimal and ramps up when distances are sparsely occupied.
 
 ### Fixed
 
