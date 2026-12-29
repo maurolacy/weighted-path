@@ -1,7 +1,7 @@
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use std::fs;
 use weighted_path::dijkstra::{
-    dijkstra_delta, dijkstra_delta_parallel, dijkstra_dial, dijkstra_fibonacci,
+    dijkstra_binary, dijkstra_delta, dijkstra_delta_parallel, dijkstra_dial, dijkstra_fibonacci,
     dijkstra_fibonacci_unsafe, dijkstra_pairing, dijkstra_radix, find_shortest_path,
     find_shortest_path_directed, parse_graph,
 };
@@ -155,6 +155,84 @@ fn benchmark_directed_different_sizes(c: &mut Criterion) {
             &graph_refs,
             |b, graph| b.iter(|| black_box(find_shortest_path(graph.clone()))),
         );
+    }
+
+    group.finish();
+}
+
+// Benchmark on freshly generated random-seed graphs: every `cargo bench`
+// invocation exercises *different* graph instances, which helps surface
+// worst/pathological cases for the various implementations. The seed used is
+// printed on each run, so an interesting result can be reproduced exactly:
+//
+//   cargo run --release --bin generate_graph -- <nodes> <density> --seed <S>
+//   cargo run --release --example delta_sweep -- <graph file>
+//
+// These scales (2k-5k nodes) are where the parallel Delta-stepping variant
+// starts to shine.
+fn benchmark_randomized(c: &mut Criterion) {
+    let mut group = c.benchmark_group("randomized");
+    group.sample_size(40);
+
+    for (num_nodes, density) in [(2000usize, 0.1f64), (5000, 0.1)] {
+        let seed = fastrand::u64(..);
+        eprintln!(
+            "randomized: n={num_nodes} density={density} seed={seed} \
+             (reproduce with: generate_graph {num_nodes} {density} --seed {seed})"
+        );
+        let graph = generate_test_graph_with_seed(num_nodes, density, false, Some(seed));
+        let graph_refs: Vec<&str> = graph.iter().map(|s| s.as_str()).collect();
+        let parsed = parse_graph(&graph_refs, true).expect("Failed to parse generated graph");
+        let adj_list = parsed.graph;
+        let n = adj_list.len();
+
+        // Cross-check: every implementation must agree on the shortest-path
+        // distance for this random instance, so each randomized bench run is
+        // also a randomized correctness test. The seed is included in the
+        // message so a failing instance is exactly reproducible.
+        let (_p_ref, dist_ref) = dijkstra_binary(0, n - 1, &adj_list);
+        for (name, dist) in [
+            ("fib_safe", dijkstra_fibonacci(0, n - 1, &adj_list).1),
+            (
+                "fib_unsafe",
+                dijkstra_fibonacci_unsafe(0, n - 1, &adj_list).1,
+            ),
+            ("pairing", dijkstra_pairing(0, n - 1, &adj_list).1),
+            ("radix", dijkstra_radix(0, n - 1, &adj_list).1),
+            ("dial", dijkstra_dial(0, n - 1, &adj_list).1),
+            ("delta", dijkstra_delta(0, n - 1, &adj_list).1),
+            ("delta_par", dijkstra_delta_parallel(0, n - 1, &adj_list).1),
+        ] {
+            assert_eq!(
+                dist, dist_ref,
+                "distance mismatch for impl {name} (seed {seed}, n {num_nodes}, density {density})"
+            );
+        }
+
+        group.bench_function(BenchmarkId::new("binary_heap", num_nodes), |b| {
+            b.iter(|| black_box(dijkstra_binary(0, n - 1, &adj_list)))
+        });
+        group.bench_function(BenchmarkId::new("fib_safe", num_nodes), |b| {
+            b.iter(|| black_box(dijkstra_fibonacci(0, n - 1, &adj_list)))
+        });
+        group.bench_function(BenchmarkId::new("fib_unsafe", num_nodes), |b| {
+            b.iter(|| black_box(dijkstra_fibonacci_unsafe(0, n - 1, &adj_list)))
+        });
+        group.bench_function(BenchmarkId::new("pairing", num_nodes), |b| {
+            b.iter(|| black_box(dijkstra_pairing(0, n - 1, &adj_list)))
+        });
+        group.bench_function(BenchmarkId::new("radix", num_nodes), |b| {
+            b.iter(|| black_box(dijkstra_radix(0, n - 1, &adj_list)))
+        });
+        group.bench_function(BenchmarkId::new("dial", num_nodes), |b| {
+            b.iter(|| black_box(dijkstra_dial(0, n - 1, &adj_list)))
+        });
+        group.bench_function(BenchmarkId::new("delta", num_nodes), |b| {
+            b.iter(|| black_box(dijkstra_delta(0, n - 1, &adj_list)))
+        });
+        group.bench_function(BenchmarkId::new("delta_par", num_nodes), |b| {
+            b.iter(|| black_box(dijkstra_delta_parallel(0, n - 1, &adj_list)))
+        });
     }
 
     group.finish();
@@ -422,4 +500,7 @@ criterion_group!(
     benchmark_fibonacci_heap_comparison
 );
 
-criterion_main!(benches, reference, heap_compare);
+// Randomised benchmark graphs for worst-case discovery (seeds are logged)
+criterion_group!(randomized, benchmark_randomized);
+
+criterion_main!(benches, reference, heap_compare, randomized);
