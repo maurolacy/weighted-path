@@ -13,6 +13,9 @@ fn main() {
         eprintln!("  output_file: Output file path (default: stdout)");
         eprintln!("  --directed: Generate directed graph (default: undirected/bidirectional)");
         eprintln!("  --max-weight <W>: Upper bound for edge weights, 1..=W (default: 100)");
+        eprintln!(
+            "  --seed <S>: Seed for the RNG (default: random); makes the output reproducible"
+        );
         std::process::exit(1);
     }
 
@@ -23,7 +26,7 @@ fn main() {
     // Check for --directed flag
     let is_directed = args.iter().any(|arg| arg == "--directed");
 
-    // Parse the optional --max-weight flag (its value follows the flag)
+    // Parse the optional --max-weight flag (value follows the flag)
     let max_weight: u32 = args
         .iter()
         .position(|arg| arg == "--max-weight")
@@ -31,17 +34,21 @@ fn main() {
         .map(|s| s.parse().expect("Max weight must be a positive integer"))
         .unwrap_or(100);
 
-    // Parse positional arguments, skipping --directed and --max-weight <W>
+    // Parse the optional --seed flag (value follows the flag)
+    let seed: Option<u64> = args
+        .iter()
+        .position(|arg| arg == "--seed")
+        .and_then(|pos| args.get(pos + 1))
+        .map(|s| s.parse().expect("Seed must be a non-negative integer"));
+
+    // Parse positional arguments, skipping flags and their values
     let mut skip_next = false;
     let positional: Vec<&String> = args
         .iter()
         .skip(2)
         .filter(|arg| {
-            if *arg == "--directed" {
-                return false;
-            }
-            if *arg == "--max-weight" {
-                skip_next = true;
+            if *arg == "--directed" || *arg == "--max-weight" || *arg == "--seed" {
+                skip_next = *arg != "--directed";
                 return false;
             }
             if skip_next {
@@ -66,11 +73,12 @@ fn main() {
     let output_file = arg_iter.next();
 
     let mut output: Box<dyn Write> = match output_file {
-        Some(path) => Box::new(
+        Some(path) => Box::new(io::BufWriter::new(
             std::fs::File::create(path)
                 .unwrap_or_else(|_| panic!("Failed to create file: {}", path)),
-        ),
-        None => Box::new(io::stdout()),
+        )),
+        // Buffered stdout too: one syscall per line dominated generation time.
+        None => Box::new(io::BufWriter::new(io::stdout().lock())),
     };
 
     // Write number of nodes
@@ -82,7 +90,10 @@ fn main() {
     }
 
     // Generate edges
-    let mut rng = fastrand::Rng::new();
+    let mut rng = match seed {
+        Some(s) => fastrand::Rng::with_seed(s),
+        None => fastrand::Rng::new(),
+    };
     let mut edge_count = 0;
 
     if is_directed {
