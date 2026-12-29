@@ -5,11 +5,14 @@ fn main() {
     let args: Vec<String> = env::args().collect();
 
     if args.len() < 2 {
-        eprintln!("Usage: generate_graph <num_nodes> [edge_density] [output_file] [--directed]");
+        eprintln!(
+            "Usage: generate_graph <num_nodes> [edge_density] [output_file] [--directed] [--max-weight <W>]"
+        );
         eprintln!("  num_nodes: Number of nodes in the graph (required)");
         eprintln!("  edge_density: Probability of edge between nodes (0.0-1.0, default: 0.1)");
         eprintln!("  output_file: Output file path (default: stdout)");
         eprintln!("  --directed: Generate directed graph (default: undirected/bidirectional)");
+        eprintln!("  --max-weight <W>: Upper bound for edge weights, 1..=W (default: 100)");
         std::process::exit(1);
     }
 
@@ -20,8 +23,36 @@ fn main() {
     // Check for --directed flag
     let is_directed = args.iter().any(|arg| arg == "--directed");
 
-    // Parse arguments, skipping --directed if present
-    let mut arg_iter = args.iter().skip(2).filter(|&arg| arg != "--directed");
+    // Parse the optional --max-weight flag (its value follows the flag)
+    let max_weight: u32 = args
+        .iter()
+        .position(|arg| arg == "--max-weight")
+        .and_then(|pos| args.get(pos + 1))
+        .map(|s| s.parse().expect("Max weight must be a positive integer"))
+        .unwrap_or(100);
+
+    // Parse positional arguments, skipping --directed and --max-weight <W>
+    let mut skip_next = false;
+    let positional: Vec<&String> = args
+        .iter()
+        .skip(2)
+        .filter(|arg| {
+            if *arg == "--directed" {
+                return false;
+            }
+            if *arg == "--max-weight" {
+                skip_next = true;
+                return false;
+            }
+            if skip_next {
+                skip_next = false;
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    let mut arg_iter = positional.into_iter();
 
     let edge_density: f64 = arg_iter
         .next()
@@ -59,7 +90,7 @@ fn main() {
         for i in 0..num_nodes {
             for j in 0..num_nodes {
                 if i != j && rng.f64() < edge_density {
-                    let weight = rng.u32(1..=100);
+                    let weight = rng.u32(1..=max_weight);
                     writeln!(output, "Node{}|Node{}|{}", i, j, weight).unwrap();
                     edge_count += 1;
                 }
@@ -71,7 +102,7 @@ fn main() {
         for i in 0..num_nodes {
             for j in (i + 1)..num_nodes {
                 if rng.f64() < edge_density {
-                    let weight = rng.u32(1..=100);
+                    let weight = rng.u32(1..=max_weight);
                     writeln!(output, "Node{}|Node{}|{}", i, j, weight).unwrap();
                     edge_count += 1;
                 }
