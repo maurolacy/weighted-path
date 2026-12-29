@@ -20,11 +20,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// amenable to parallelisation (buckets can be processed concurrently); this
 /// implementation is the sequential baseline.
 ///
-/// The bucket width `delta` is chosen automatically as the finest
-/// granularity (Δ = 1), the safest default per this crate's benchmarks; use
-/// [`dijkstra_delta_with_delta`] to tune the width for graphs whose distance
-/// range is huge (e.g. road-like graphs). The width is rounded up to the next
-/// power of two, so bucket indices are computed with a bit shift.
+/// The bucket width starts at the finest granularity (Δ = 1) and **adapts
+/// dynamically** as the run progresses: it doubles when a window of phases
+/// passes with very little work (sparsely occupied distances — the regime
+/// where wide windows save bucket scans, e.g. graphs with a huge distance
+/// range) and halves when a phase produces excessive in-bucket cascades
+/// (redundant re-relaxation work). Widths are powers of two, so re-bucketing
+/// is a cheap merge/split of the bucket list. On small-diameter graphs the
+/// width simply stays at Δ = 1, which measurements show is optimal there.
 ///
 /// Time complexity: `O(V + E + C / delta)` bucket operations plus the
 /// relaxation work, where `C` is the maximum tentative distance.
@@ -52,16 +55,15 @@ pub fn dijkstra_delta(
     end: usize,
     graph: &[Vec<(usize, u32)>],
 ) -> (Vec<usize>, Option<u32>) {
-    let delta = default_delta(graph);
-    dijkstra_delta_with_delta(start, end, graph, delta)
+    delta_core(start, end, graph, None)
 }
 
-/// Delta-stepping with an explicit bucket width.
+/// Delta-stepping with a fixed, caller-chosen bucket width.
 ///
-/// Identical to [`dijkstra_delta`], but with a caller-chosen `delta`. Any
-/// `delta >= 1` yields correct results; the value only affects how edges are
-/// split into light (weight <= Δ) and heavy (weight > Δ) classes — where Δ is
-/// `delta` rounded up to the next power of two — and therefore the
+/// Unlike [`dijkstra_delta`], the width does **not** adapt during the run:
+/// any `delta >= 1` yields correct results, and the value only affects how
+/// edges are split into light (weight <= Δ) and heavy (weight > Δ) classes —
+/// where Δ is `delta` rounded up to the next power of two — and therefore the
 /// performance profile. Larger widths suit graphs with a huge distance range;
 /// on small-diameter graphs they cause redundant in-bucket work.
 ///
@@ -93,7 +95,19 @@ pub fn dijkstra_delta_with_delta(
     delta: u32,
 ) -> (Vec<usize>, Option<u32>) {
     assert!(delta >= 1, "delta must be at least 1");
+    delta_core(start, end, graph, Some(bucket_shift(delta)))
+}
 
+/// Shared sequential driver. With `fixed_shift == None` the bucket width is
+/// adaptive: it starts at Δ = 1 and doubles/halves based on measured phase
+/// activity (see [`AdaptiveWidth`]). With `Some(shift)` the width is pinned
+/// to `1 << shift` for the whole run.
+fn delta_core(
+    start: usize,
+    end: usize,
+    graph: &[Vec<(usize, u32)>],
+    fixed_shift: Option<u32>,
+) -> (Vec<usize>, Option<u32>) {
     let num_nodes = graph.len();
     let mut distances = vec![u32::MAX; num_nodes];
     let mut previous: Vec<Option<usize>> = vec![None; num_nodes];
@@ -101,23 +115,29 @@ pub fn dijkstra_delta_with_delta(
     distances[start] = 0;
 
     // Bucket i holds nodes whose tentative distance lies in
-    // [i * delta_eff, (i + 1) * delta_eff), where delta_eff is `delta`
-    // rounded up to the next power of two; bucket indices are then computed
-    // with a bit shift instead of a division. Buckets are created on demand.
-    let shift = bucket_shift(delta);
-    let delta_eff = 1u64 << shift;
-    let width = delta_eff as u32;
+    // [i * delta_eff, (i + 1) * delta_eff), where delta_eff = 1 << shift;
+    // bucket indices are computed with a bit shift. Buckets are created on
+    // demand. In adaptive mode the width starts at Δ = 1.
+    let adaptive = fixed_shift.is_none();
+    let mut shift = fixed_shift.unwrap_or(0);
+    let mut width = (1u64 << shift) as u32;
 
     let mut buckets: Vec<Vec<usize>> = vec![vec![start]];
     let mut batch_buffer: Vec<usize> = Vec::new();
     let mut settled_buffer: Vec<usize> = Vec::new();
     let mut settled_epoch = vec![usize::MAX; num_nodes];
+    // Monotone stamp for the settled dedup: bumped on every phase and on
+    // every re-bucketing (which renumbers the phases), so stale stamps can
+    // never collide with a new phase index.
+    let mut epoch: usize = 0;
+    let mut tracker = AdaptiveWidth::new();
 
     let mut phase: usize = 0;
 
     'phases: while phase < buckets.len() {
         if buckets[phase].is_empty() {
             phase += 1;
+            epoch += 1;
             continue;
         }
 
@@ -125,6 +145,7 @@ pub fn dijkstra_delta_with_delta(
         // relaxations may re-insert nodes into this bucket with improved
         // distances, so the batches are repeated.
         settled_buffer.clear();
+        let mut cascades: usize = 0;
 
         while !buckets[phase].is_empty() {
             // Swap the bucket out so the batch's buffer capacity is reused
@@ -137,8 +158,8 @@ pub fn dijkstra_delta_with_delta(
 
                 // Record each node once per phase, so the heavy pass does not
                 // redo work for stale duplicate drains.
-                if settled_epoch[node] != phase {
-                    settled_epoch[node] = phase;
+                if settled_epoch[node] != epoch {
+                    settled_epoch[node] = epoch;
                     settled_buffer.push(node);
                 }
 
@@ -150,11 +171,11 @@ pub fn dijkstra_delta_with_delta(
                         if new_distance < distances[neighbour] {
                             distances[neighbour] = new_distance;
                             previous[neighbour] = Some(node);
-                            push_to_bucket(
-                                &mut buckets,
-                                (new_distance >> shift) as usize,
-                                neighbour,
-                            );
+                            let index = (new_distance >> shift) as usize;
+                            if index == phase {
+                                cascades += 1;
+                            }
+                            push_to_bucket(&mut buckets, index, neighbour);
                         }
                     }
                 }
@@ -183,15 +204,37 @@ pub fn dijkstra_delta_with_delta(
         }
 
         phase += 1;
+        epoch += 1;
 
         // Early termination: bucket `phase - 1` (and all earlier buckets) has
         // been fully processed, so every node whose tentative distance is
-        // below `phase * delta` is settled. If `end`'s distance falls below
-        // that threshold, it is final: any remaining candidate path would
-        // have to pass through a node with tentative distance >= phase *
-        // delta, and can only be longer.
+        // below `phase * delta_eff` is settled. If `end`'s distance falls
+        // below that threshold, it is final: any remaining candidate path
+        // would have to pass through a node with tentative distance >=
+        // phase * delta_eff, and can only be longer.
         if u64::from(distances[end]) < (phase as u64) << shift {
             break 'phases;
+        }
+
+        // Adapt the bucket width (adaptive mode only). Re-bucketing is a
+        // cheap merge (grow) or split (shrink) of the bucket list, and bumps
+        // the epoch so the settled dedup stays sound across renumbering.
+        if adaptive {
+            match tracker.end_of_phase(settled_buffer.len(), cascades) {
+                Adapt::Grow if shift < MAX_SHIFT => {
+                    widen_buckets(&mut buckets, &mut phase);
+                    epoch += 1;
+                    shift += 1;
+                    width = (1u64 << shift) as u32;
+                }
+                Adapt::Shrink if shift > 0 => {
+                    narrow_buckets(&mut buckets, &mut phase, shift, |node| distances[node]);
+                    epoch += 1;
+                    shift -= 1;
+                    width = (1u64 << shift) as u32;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -220,6 +263,119 @@ fn push_to_bucket(buckets: &mut Vec<Vec<usize>>, index: usize, node: usize) {
     buckets[index].push(node);
 }
 
+/// Outcome of the adaptive bucket-width tracker at the end of a phase.
+enum Adapt {
+    /// Double the bucket width (merge adjacent buckets).
+    Grow,
+    /// Halve the bucket width (split buckets by distance).
+    Shrink,
+    /// Keep the current width.
+    None,
+}
+
+/// Number of phases in a grow-decision window.
+const GROW_WINDOW_PHASES: usize = 16;
+/// Maximum total settled nodes in a window for the width to grow.
+const GROW_WINDOW_SETTLED: usize = 64;
+/// Re-insertions into the current bucket above which the width shrinks.
+const CASCADE_THRESHOLD: usize = 4096;
+/// Windows to wait after a shrink before growing again.
+const GROW_COOLDOWN_WINDOWS: usize = 1;
+/// Upper bound on the width shift (keeps `1 << shift` within u32 range).
+const MAX_SHIFT: u32 = 31;
+
+/// Tracks per-phase activity to drive the adaptive bucket width.
+///
+/// The width grows when a window of phases passes with very little work
+/// (distances are sparsely occupied — the regime where wide windows save
+/// bucket scans, e.g. graphs with a huge distance range). It shrinks when a
+/// phase produces excessive in-bucket cascades (redundant re-relaxation work
+/// — the regime where fine windows win).
+struct AdaptiveWidth {
+    window_settled: usize,
+    window_phases: usize,
+    cooldown_windows: usize,
+}
+
+impl AdaptiveWidth {
+    fn new() -> Self {
+        AdaptiveWidth {
+            window_settled: 0,
+            window_phases: 0,
+            cooldown_windows: 0,
+        }
+    }
+
+    /// Called at the end of each phase with the number of nodes settled and
+    /// the number of cascade re-insertions observed during the phase.
+    fn end_of_phase(&mut self, settled: usize, cascades: usize) -> Adapt {
+        if cascades > CASCADE_THRESHOLD {
+            // Excessive in-bucket cascades: refine the width.
+            self.reset_window();
+            self.cooldown_windows = GROW_COOLDOWN_WINDOWS;
+            return Adapt::Shrink;
+        }
+
+        self.window_settled += settled;
+        self.window_phases += 1;
+
+        if self.window_phases < GROW_WINDOW_PHASES {
+            return Adapt::None;
+        }
+
+        let grow = self.cooldown_windows == 0 && self.window_settled <= GROW_WINDOW_SETTLED;
+        self.reset_window();
+        self.cooldown_windows = self.cooldown_windows.saturating_sub(1);
+        if grow { Adapt::Grow } else { Adapt::None }
+    }
+
+    fn reset_window(&mut self) {
+        self.window_settled = 0;
+        self.window_phases = 0;
+    }
+}
+
+/// Double the bucket width by merging each pair of adjacent buckets
+/// (buckets `2j` and `2j + 1` become bucket `j`); the phase index halves
+/// accordingly. Every pending node keeps a bucket at or after the new phase,
+/// so the phase-order invariant is preserved.
+fn widen_buckets(buckets: &mut Vec<Vec<usize>>, phase: &mut usize) {
+    let old = std::mem::take(buckets);
+    buckets.reserve(old.len().div_ceil(2));
+    for (i, bucket) in old.into_iter().enumerate() {
+        let target = i / 2;
+        if target == buckets.len() {
+            buckets.push(bucket);
+        } else {
+            buckets[target].extend(bucket);
+        }
+    }
+    *phase /= 2;
+}
+
+/// Halve the bucket width by splitting each bucket: a node with distance `d`
+/// in old bucket `j` moves to new bucket `2j + bit`, where `bit` is bit
+/// `old_shift - 1` of `d`. The phase index doubles accordingly.
+fn narrow_buckets(
+    buckets: &mut Vec<Vec<usize>>,
+    phase: &mut usize,
+    old_shift: u32,
+    dist: impl Fn(usize) -> u32,
+) {
+    let old = std::mem::take(buckets);
+    buckets.reserve(2 * old.len());
+    for (j, bucket) in old.into_iter().enumerate() {
+        let base = 2 * j;
+        buckets.push(Vec::new());
+        buckets.push(Vec::new());
+        for node in bucket {
+            let bit = ((dist(node) >> (old_shift - 1)) & 1) as usize;
+            buckets[base + bit].push(node);
+        }
+    }
+    *phase *= 2;
+}
+
 /// Number of shift bits for the bucket width: `delta` rounded up to the next
 /// power of two (clamped to 2^31 so the shift stays in range for u32
 /// distances).
@@ -231,18 +387,6 @@ fn bucket_shift(delta: u32) -> u32 {
 /// Choose a default bucket width.
 ///
 /// The safest default is the finest granularity, Δ = 1: every edge is then
-/// "heavy", each node is settled exactly once, and the algorithm behaves like
-/// Dial's algorithm. Larger widths reduce the bucket count (useful when the
-/// distance range is huge, e.g. road-like graphs) but introduce redundant
-/// in-bucket relaxation work that dominates on small-diameter graphs —
-/// measurements across this crate's benchmark families show Δ = 1 is optimal
-/// at every scale tested. Callers working with graphs whose distances span a
-/// huge range should tune the width via `dijkstra_delta_with_delta` /
-/// `dijkstra_delta_parallel_with_delta`.
-fn default_delta(_graph: &[Vec<(usize, u32)>]) -> u32 {
-    1
-}
-
 /// Insertions collected during a parallel round: `(bucket_index, node)`.
 type Insertions = Vec<(usize, usize)>;
 
@@ -263,7 +407,9 @@ const PARALLEL_THRESHOLD: usize = 1024;
 ///
 /// Distances are deterministic. Paths may differ from the sequential
 /// implementation (and from the heap-based variants) when several optimal
-/// paths exist, per this crate's usual convention.
+/// paths exist, per this crate's usual convention. Like the sequential
+/// variant, the bucket width starts at Δ = 1 and adapts dynamically during
+/// the run (re-bucketing happens on the single-threaded merge paths).
 ///
 /// Limitations: node IDs must fit in 32 bits, since each node's
 /// (distance, predecessor) pair is packed into a single atomic word. Uses
@@ -293,14 +439,14 @@ pub fn dijkstra_delta_parallel(
     end: usize,
     graph: &[Vec<(usize, u32)>],
 ) -> (Vec<usize>, Option<u32>) {
-    let delta = default_delta(graph);
-    dijkstra_delta_parallel_with_delta(start, end, graph, delta)
+    delta_parallel_core(start, end, graph, None)
 }
 
-/// Parallel Delta-stepping with an explicit bucket width.
+/// Parallel Delta-stepping with a fixed, caller-chosen bucket width.
 ///
-/// Identical to [`dijkstra_delta_parallel`], but with a caller-chosen
-/// `delta`. See [`dijkstra_delta_with_delta`] for the semantics of `delta`.
+/// Identical to [`dijkstra_delta_parallel`], but the width does **not**
+/// adapt during the run. See [`dijkstra_delta_with_delta`] for the semantics
+/// of `delta`.
 ///
 /// # Panics
 ///
@@ -312,7 +458,16 @@ pub fn dijkstra_delta_parallel_with_delta(
     delta: u32,
 ) -> (Vec<usize>, Option<u32>) {
     assert!(delta >= 1, "delta must be at least 1");
+    delta_parallel_core(start, end, graph, Some(bucket_shift(delta)))
+}
 
+/// Shared parallel driver; same `fixed_shift` convention as [`delta_core`].
+fn delta_parallel_core(
+    start: usize,
+    end: usize,
+    graph: &[Vec<(usize, u32)>],
+    fixed_shift: Option<u32>,
+) -> (Vec<usize>, Option<u32>) {
     let num_nodes = graph.len();
 
     // Packed (distance, predecessor) per node: distance in the high 32 bits,
@@ -323,16 +478,20 @@ pub fn dijkstra_delta_parallel_with_delta(
     let state: Vec<AtomicU64> = initial.into_iter().map(AtomicU64::new).collect();
 
     // Bucket i holds nodes whose tentative distance lies in
-    // [i * delta_eff, (i + 1) * delta_eff), where delta_eff is `delta`
-    // rounded up to the next power of two; bucket indices are computed with a
-    // bit shift. Buckets are created on demand.
-    let shift = bucket_shift(delta);
-    let delta_eff = 1u64 << shift;
-    let width = delta_eff as u32;
+    // [i * delta_eff, (i + 1) * delta_eff), where delta_eff = 1 << shift;
+    // bucket indices are computed with a bit shift. Buckets are created on
+    // demand. In adaptive mode the width starts at Δ = 1.
+    let adaptive = fixed_shift.is_none();
+    let mut shift = fixed_shift.unwrap_or(0);
+    let mut width = (1u64 << shift) as u32;
 
     let mut buckets: Vec<Vec<usize>> = vec![vec![start]];
     let mut batch_buffer: Vec<usize> = Vec::new();
     let mut settled_epoch = vec![usize::MAX; num_nodes];
+    // Monotone stamp for the settled dedup: bumped on every phase and on
+    // every re-bucketing (which renumbers the phases).
+    let mut epoch: usize = 0;
+    let mut tracker = AdaptiveWidth::new();
 
     let mut phase: usize = 0;
     let mut settled_all: Vec<usize> = Vec::new();
@@ -340,6 +499,7 @@ pub fn dijkstra_delta_parallel_with_delta(
     'phases: while phase < buckets.len() {
         if buckets[phase].is_empty() {
             phase += 1;
+            epoch += 1;
             continue;
         }
 
@@ -347,6 +507,8 @@ pub fn dijkstra_delta_parallel_with_delta(
         // the light edges of every node in the batch concurrently; improved
         // nodes re-enter the current bucket (or spill into the next one),
         // and the fold/reduce boundary acts as the barrier between rounds.
+        let mut cascades: usize = 0;
+        let mut phase_settled: usize = 0;
         loop {
             if buckets[phase].is_empty() {
                 break;
@@ -389,9 +551,10 @@ pub fn dijkstra_delta_parallel_with_delta(
 
             // Record each node once per phase, so the heavy pass does not redo
             // work for stale duplicate drains.
+            phase_settled += settled.len();
             for node in settled {
-                if settled_epoch[node] != phase {
-                    settled_epoch[node] = phase;
+                if settled_epoch[node] != epoch {
+                    settled_epoch[node] = epoch;
                     settled_all.push(node);
                 }
             }
@@ -400,6 +563,7 @@ pub fn dijkstra_delta_parallel_with_delta(
             // current bucket, everything else lands in its future bucket.
             for (bucket_index, node) in insertions {
                 if bucket_index == phase {
+                    cascades += 1;
                     buckets[phase].push(node);
                 } else {
                     push_to_bucket(&mut buckets, bucket_index, node);
@@ -439,15 +603,40 @@ pub fn dijkstra_delta_parallel_with_delta(
         }
 
         phase += 1;
+        epoch += 1;
 
         // Early termination: bucket `phase - 1` (and all earlier buckets) has
         // been fully processed, so every node whose tentative distance is
-        // below `phase * delta` is settled. If `end`'s distance falls below
-        // that threshold, it is final: any remaining candidate path would
-        // have to pass through a node with tentative distance >= phase *
-        // delta, and can only be longer.
+        // below `phase * delta_eff` is settled. If `end`'s distance falls
+        // below that threshold, it is final: any remaining candidate path
+        // would have to pass through a node with tentative distance >=
+        // phase * delta_eff, and can only be longer.
         if u64::from(unpack_dist(state[end].load(Ordering::Acquire))) < (phase as u64) << shift {
             break 'phases;
+        }
+
+        // Adapt the bucket width (adaptive mode only); re-bucketing happens
+        // on this single-threaded path and bumps the epoch so the settled
+        // dedup stays sound across renumbering.
+        if adaptive {
+            match tracker.end_of_phase(phase_settled, cascades) {
+                Adapt::Grow if shift < MAX_SHIFT => {
+                    widen_buckets(&mut buckets, &mut phase);
+                    epoch += 1;
+                    shift += 1;
+                    width = (1u64 << shift) as u32;
+                }
+                Adapt::Shrink if shift > 0 => {
+                    let old_shift = shift;
+                    shift -= 1;
+                    width = (1u64 << shift) as u32;
+                    narrow_buckets(&mut buckets, &mut phase, old_shift, |node| {
+                        unpack_dist(state[node].load(Ordering::Acquire))
+                    });
+                    epoch += 1;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -811,5 +1000,94 @@ mod tests {
     fn test_parallel_zero_delta_panics() {
         let graph = vec![vec![(1, 1)], vec![]];
         let _ = dijkstra_delta_parallel_with_delta(0, 1, &graph, 0);
+    }
+
+    #[test]
+    fn test_adaptive_matches_fixed_and_binary() {
+        // The adaptive width must agree with the binary heap and with the
+        // fixed Δ = 1 run on every case (distances always; paths where the
+        // optimum is unique).
+        let test_cases = vec![
+            (
+                vec![vec![(1, 1)], vec![(2, 1)], vec![]],
+                0,
+                2,
+                vec![0, 1, 2],
+            ),
+            (vec![vec![], vec![]], 0, 1, vec![]),
+            (vec![vec![]], 0, 0, vec![0]),
+            (
+                vec![
+                    vec![(1, 4), (2, 2)],
+                    vec![(2, 1), (3, 5)],
+                    vec![(1, 1), (3, 8), (4, 10)],
+                    vec![(4, 2)],
+                    vec![],
+                ],
+                0,
+                4,
+                vec![0, 2, 1, 3, 4],
+            ),
+            // Multiple optimal paths: compare distances only.
+            (
+                vec![
+                    vec![(1, 1), (2, 5)],
+                    vec![(2, 1), (3, 2)],
+                    vec![(3, 3)],
+                    vec![],
+                ],
+                0,
+                3,
+                vec![],
+            ),
+        ];
+
+        for (graph, start, end, unique_expected_path) in test_cases {
+            let (_pb, dist_bin) = dijkstra_binary(start, end, &graph);
+            let (path_ad, dist_ad) = dijkstra_delta(start, end, &graph);
+            let (_pf, dist_fixed) = dijkstra_delta_with_delta(start, end, &graph, 1);
+            let (_pp, dist_par_ad) = dijkstra_delta_parallel(start, end, &graph);
+
+            assert_eq!(dist_bin, dist_ad, "binary vs adaptive");
+            assert_eq!(dist_fixed, dist_ad, "fixed vs adaptive");
+            assert_eq!(dist_bin, dist_par_ad, "binary vs adaptive parallel");
+
+            if !unique_expected_path.is_empty() {
+                assert_eq!(path_ad, unique_expected_path);
+            }
+        }
+    }
+
+    #[test]
+    fn test_adaptive_huge_distance_range() {
+        // Weights spanning 1..=100_000: a fixed Δ = 1 run would need millions
+        // of buckets, so the adaptive width must ramp up and still produce
+        // correct distances (checked against the binary heap and a
+        // well-chosen fixed width).
+        let mut rng = fastrand::Rng::with_seed(7);
+        let num_nodes = 200;
+        let mut graph = vec![Vec::new(); num_nodes];
+
+        for i in 0..num_nodes {
+            for j in (i + 1)..num_nodes {
+                if rng.f64() < 0.04 {
+                    let weight = rng.u32(1..=100_000);
+                    graph[i].push((j, weight));
+                    graph[j].push((i, weight));
+                }
+            }
+        }
+
+        let (_pb, dist_bin) = dijkstra_binary(0, num_nodes - 1, &graph);
+        let (_pa, dist_ad) = dijkstra_delta(0, num_nodes - 1, &graph);
+        let (_pp, dist_par) = dijkstra_delta_parallel(0, num_nodes - 1, &graph);
+        let (_pf, dist_fixed) = dijkstra_delta_with_delta(0, num_nodes - 1, &graph, 1 << 12);
+
+        assert_eq!(dist_bin, dist_ad, "binary vs adaptive (huge range)");
+        assert_eq!(
+            dist_bin, dist_par,
+            "binary vs adaptive parallel (huge range)"
+        );
+        assert_eq!(dist_fixed, dist_ad, "fixed vs adaptive (huge range)");
     }
 }
