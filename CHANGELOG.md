@@ -42,6 +42,11 @@ and the project follows Semantic Versioning.
 - Bucket widths are rounded up to powers of two, so bucket indices are
   computed with a bit shift instead of a division; batches reuse their buffers
   across rounds; settled nodes are de-duplicated per phase via epoch stamps.
+- Light edges are those strictly lighter than the width (`weight < Δ`), which
+  makes the light set empty at Δ = 1: the in-bucket light pass is then skipped
+  entirely, removing a full edge scan in the dominant regime (measured −23 %
+  to −40 % on the Δ = 1 paths). Boundary edges (weight == Δ) are classified as
+  heavy, which preserves both bucket-placement invariants.
 
 ### Fixed
 
