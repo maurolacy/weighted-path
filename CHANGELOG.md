@@ -5,7 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is loosely inspired by [Keep a Changelog](https://keepachangelog.com/),
 and the project follows Semantic Versioning.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-29
+
+### Breaking
+
+- Move Delta-stepping out of the `dijkstra` module into its own top-level
+  `delta` module: `weighted_path::delta::{dijkstra_delta,
+  dijkstra_delta_with_delta, dijkstra_delta_parallel,
+  dijkstra_delta_parallel_with_delta, find_shortest_path_delta,
+  find_shortest_path_delta_parallel}`. Delta-stepping is a shortest-path
+  algorithm in its own right rather than a Dijkstra heap variant (it departs
+  from Dijkstra's monotone settlement order), so it no longer lives under
+  `dijkstra`. The `dijkstra` module keeps the strict Dijkstra family (generic
+  core, heap wrappers, parsing).
 
 ### Added
 
@@ -35,7 +47,13 @@ and the project follows Semantic Versioning.
   heap-comparison benchmark groups, including distance cross-checks against
   the other implementations.
 - Add a `delta_sweep` analysis example (bucket-width sweep + cross-implementation
-  timings on a given graph) and a `--max-weight <W>` flag to `generate_graph`.
+  timings on a given graph) and a `--max-weight <W>` / `--seed <S>` flag to
+  `generate_graph`.
+- Add a `randomized` benchmark group: freshly generated random-seed
+  graphs at 2k and 5k nodes (the scales where parallel Delta-stepping shines).
+  Seeds are printed on each run so interesting/pathological results can be
+  reproduced exactly with `generate_graph --seed`, and every implementation is
+  cross-checked against the binary heap on each random instance.
 
 ### Changed
 
@@ -55,6 +73,9 @@ and the project follows Semantic Versioning.
   heap (in-bucket light-edge cascades grow super-linearly on small-diameter
   graphs). The adaptive width eliminates this failure mode: it stays at Δ = 1
   where that is optimal and ramps up when distances are sparsely occupied.
+- `generate_graph` wrote one unbuffered syscall per output line: generating a
+  5k-node graph took ~12.8 s (11.4 s of it in sys time). Output is now
+  buffered: ~0.34 s, byte-for-byte identical output.
 
 ### Fixed
 
