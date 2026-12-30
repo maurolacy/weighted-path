@@ -20,8 +20,8 @@ pub struct DialHandle {
 
 /// Dial's algorithm bucket-based structure.
 ///
-/// Buckets are indexed by exact distance values. Bucket[i] contains all nodes
-/// with distance i. We process buckets in order (0, 1, 2, ...).
+/// Buckets are indexed by exact distance values. Bucket `i` contains all nodes
+/// with distance `i`. We process buckets in order (0, 1, 2, ...).
 pub struct DialHeap {
     /// Buckets indexed by distance: buckets[i] contains nodes with distance i.
     /// Uses Vec with swap_remove for O(1) removal.
