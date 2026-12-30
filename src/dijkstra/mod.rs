@@ -735,6 +735,35 @@ mod tests {
     }
 
     #[test]
+    fn test_fibonacci_random_instance_regression() {
+        // Regression test: this seeded random instance (1000 nodes, weights
+        // 1..=100000) used to panic with "RefCell already borrowed" inside
+        // FibonacciHeap::link — extract_min of a singleton root with several
+        // children left the first child's sibling pointers stale, corrupting
+        // the root-list ring. (A hand-built minimal repro was attempted and
+        // did not trigger the corruption; this full instance does, so it is
+        // kept as the regression guard.)
+        let mut rng = fastrand::Rng::with_seed(11005243875594096472);
+        let num_nodes = 1000;
+        let mut graph = vec![Vec::new(); num_nodes];
+        for i in 0..num_nodes {
+            for j in (i + 1)..num_nodes {
+                if rng.f64() < 0.1 {
+                    let weight = rng.u32(1..=100_000);
+                    graph[i].push((j, weight));
+                    graph[j].push((i, weight));
+                }
+            }
+        }
+
+        let (_p_expected, dist_expected) = dijkstra_binary(0, num_nodes - 1, &graph);
+        let (_p_fib, dist_fib) = dijkstra_fibonacci(0, num_nodes - 1, &graph);
+        let (_p_unsafe, dist_unsafe) = dijkstra_fibonacci_unsafe(0, num_nodes - 1, &graph);
+        assert_eq!(dist_fib, dist_expected, "safe fibonacci heap mismatch");
+        assert_eq!(dist_unsafe, dist_expected, "unsafe fibonacci heap mismatch");
+    }
+
+    #[test]
     fn test_empty_lines_in_edges() {
         // Should skip empty lines in edge definitions
         let input = vec!["2", "A", "B", "A|B|5", "", "A|B|3"];

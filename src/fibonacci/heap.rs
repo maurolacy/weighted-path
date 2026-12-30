@@ -134,6 +134,14 @@ impl FibonacciHeap {
                         self.min = Some(child);
                     }
                 } else {
+                    // The root list is empty: this child becomes its own
+                    // singleton root. Its left/right pointers are stale (they
+                    // still reference its former siblings in the child list),
+                    // so reset them first — otherwise the next
+                    // add_to_root_list splices against stale pointers and
+                    // corrupts the ring (which later panics in `link`).
+                    child.borrow_mut().left = Some(Rc::clone(&child));
+                    child.borrow_mut().right = Some(Rc::clone(&child));
                     self.min = Some(child);
                 }
             }
