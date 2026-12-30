@@ -379,4 +379,47 @@ mod tests {
         assert_eq!(heap.extract_min(), Some((10, 1)));
         assert_eq!(heap.extract_min(), Some((30, 3)));
     }
+
+    #[test]
+    fn test_safe_promoted_children_reset_ring_links_no_decrease_key() {
+        // Minimal sequence using only insert and extract_min. After two
+        // extracts, a former multi-child root ring is promoted into an empty
+        // root list. Its first promoted child's left/right pointers used to
+        // retain stale sibling links from the old child ring, losing a node
+        // and returning 5 before 4.
+        let mut heap = FibonacciHeap::new();
+        let keys = [1, 5, 3, 4, 1];
+        for (id, &key) in keys.iter().enumerate() {
+            heap.insert(key, id);
+        }
+
+        let extracted: Vec<u32> = (0..5)
+            .filter_map(|_| heap.extract_min().map(|(key, _)| key))
+            .collect();
+        assert_eq!(extracted, vec![1, 1, 3, 4, 5]);
+        assert_eq!(heap.extract_min(), None);
+        assert!(heap.is_empty());
+    }
+
+    #[test]
+    fn test_safe_singleton_root_promotion_refcell_regression() {
+        // Minimal reproducer for the pre-fix `RefCell already borrowed` panic
+        // in `link`. The first two extracts leave the root ring structured
+        // such that the subsequent decrease_key/insert sequence makes
+        // consolidate call link on a node with corrupt ring links.
+        let mut heap = FibonacciHeap::new();
+        let handle0 = heap.insert(4, 0);
+        heap.insert(2, 1);
+        heap.insert(3, 2);
+        heap.insert(1, 3);
+        heap.insert(3, 4);
+
+        assert_eq!(heap.extract_min(), Some((1, 3)));
+        assert_eq!(heap.extract_min(), Some((2, 1)));
+        assert!(heap.decrease_key(&handle0, 2));
+
+        heap.insert(3, 5);
+        heap.insert(1, 6);
+        assert_eq!(heap.extract_min(), Some((1, 6)));
+    }
 }

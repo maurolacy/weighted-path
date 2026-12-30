@@ -263,3 +263,46 @@ impl Drop for UnsafeFibonacciHeap {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_unsafe_promoted_children_sequences_no_decrease_key() {
+        // Same insert/extract sequence that corrupted the pre-fix safe heap's
+        // root ring. Unsafe extract_min splices children into the existing root
+        // ring via add_to_root_list (which overwrites left/right) and then
+        // unlinks the old minimum, so it does not have that stale-link path.
+        let mut heap = UnsafeFibonacciHeap::new();
+        let keys = [1, 5, 3, 4, 1];
+        for (id, &key) in keys.iter().enumerate() {
+            heap.insert(key, id);
+        }
+
+        let extracted: Vec<u32> = (0..5)
+            .filter_map(|_| heap.extract_min().map(|(key, _)| key))
+            .collect();
+        assert_eq!(extracted, vec![1, 1, 3, 4, 5]);
+        assert_eq!(heap.extract_min(), None);
+        assert!(heap.is_empty());
+    }
+
+    #[test]
+    fn test_unsafe_singleton_root_promotion_sequence() {
+        let mut heap = UnsafeFibonacciHeap::new();
+        let handle0 = heap.insert(4, 0);
+        heap.insert(2, 1);
+        heap.insert(3, 2);
+        heap.insert(1, 3);
+        heap.insert(3, 4);
+
+        assert_eq!(heap.extract_min(), Some((1, 3)));
+        assert_eq!(heap.extract_min(), Some((2, 1)));
+        assert!(heap.decrease_key(handle0, 2));
+
+        heap.insert(3, 5);
+        heap.insert(1, 6);
+        assert_eq!(heap.extract_min(), Some((1, 6)));
+    }
+}
