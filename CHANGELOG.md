@@ -7,6 +7,8 @@ and the project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-30
+
 ### Fixed
 
 - Delta-stepping bucket storage no longer grows with the distance range.
