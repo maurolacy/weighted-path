@@ -11,15 +11,15 @@ and the project follows Semantic Versioning.
 
 ### Added
 
-- **Performance scaling plots in the README** (`assets/*.svg`, rendered by
-  `scripts/perf_plots.gp` with gnuplot): time vs graph size, vs edge density,
-  vs weight range, and parallel thread scaling. Data comes from the new
-  `perf_sweep` example — fixed-seed generated graphs, pre-built adjacency
-  lists, median of repeated runs with a BFS-farthest target so scaling is
-  not confounded by early termination, distances cross-checked against the
-  binary heap on every point. The plots make the radix heap's super-linear
-  degradation on small weight ranges and Dial's distance-range blow-up
-  (including its 10M bucket guard) directly visible.
+- **Performance scaling plots in the README** (`assets/*.png`, rendered by
+  `scripts/perf_plots.gp` with gnuplot/pngcairo): time vs graph size, vs
+  edge density, vs weight range, and parallel thread scaling. Data comes
+  from the new `perf_sweep` example — fixed-seed generated graphs, pre-built
+  adjacency lists, median of repeated runs with a BFS-farthest target so
+  scaling is not confounded by early termination, distances cross-checked
+  against the binary heap on every point. The plots make the radix heap's
+  super-linear degradation on small weight ranges and Dial's distance-range
+  blow-up (including its 10M bucket guard) directly visible.
 
 ## [0.7.2] - 2026-12-30
 

@@ -579,7 +579,7 @@ cargo run --release --example perf_sweep -- all
 gnuplot scripts/perf_plots.gp
 ```
 
-![Time vs graph size](assets/size_sweep.svg)
+![Time vs graph size](assets/size_sweep.png)
 
 *Time vs graph size (density 0.1, weights 1..=100, log–log).* The bucket-based
 implementations and the binary heap form the leading pack; parallel
@@ -587,7 +587,7 @@ Delta-stepping takes over at scale. The radix heap degrades super-linearly on
 these bounded-weight graphs (253 ms vs 14 ms for the binary heap at 20k
 nodes) — under audit investigation.
 
-![Time vs edge density](assets/density_sweep.svg)
+![Time vs edge density](assets/density_sweep.png)
 
 *Time vs edge density (n = 2000, weights 1..=100, log y).* Times grow
 sub-linearly with density and the curves are intentionally *not* smoothed
@@ -595,7 +595,7 @@ into monotonicity: on denser graphs the diameter shrinks, so even the
 farthest target sits geodesically close and every implementation terminates
 early — a real effect of target queries, not measurement noise.
 
-![Time vs weight range](assets/weight_sweep.svg)
+![Time vs weight range](assets/weight_sweep.png)
 
 *Time vs maximum edge weight (n = 1000, density 0.05, log–log).* The
 heap-based variants are flat (their cost depends on comparisons, not key
@@ -606,7 +606,7 @@ range. The radix heap shows the opposite sensitivity: it is fast for large
 ranges but pathological for tiny ones (13× slower than the binary heap at
 weights 1..=10).
 
-![Thread scaling](assets/thread_sweep.svg)
+![Thread scaling](assets/thread_sweep.png)
 
 *Thread scaling (n = 20 000, density 0.1, weights 1..=100).* Parallel
 Delta-stepping improves ~2.4× from one to eight threads but stays above the
