@@ -506,7 +506,7 @@ The current implementation uses:
 - Fibonacci and Pairing heaps provide significant speedups on dense graphs.
 - Pairing heap often outperforms Fibonacci heap in practice due to lower constant factors.
 - The unsafe Fibonacci variant is fastest but requires careful memory management.
-- Radix heap is particularly effective when edge weights are bounded integers (as in this implementation, where weights are `u32` in range 1..=100).
+- Radix heap: its O(E + V log C) complexity favours *large* key ranges; with small bounded weight ranges it was measured to degrade super-linearly at scale — see the scaling plots below (under audit investigation).
 - Dial's algorithm excels with small integer edge weights and dense graphs. Its bucket-based approach avoids priority queue overhead, making it competitive with or faster than advanced heap structures for this use case.
 - Sequential Delta-stepping with the adaptive width sits in the leading performance pack on small graphs: on the reference cases it is on par with the binary heap on the sparse graph and ~2.4× faster on the dense one — the fastest implementation measured there. On the 20k-node showcase instance it is ~10× faster than the binary heap and ~6× faster than Dial's algorithm (single pinned-seed instance; early termination benefits depend on how far the target is from the source). The width stays at Δ = 1 on these small-diameter graphs, which measurements show is optimal there; at Δ = 1 the in-bucket light pass is skipped entirely (no edge can weigh less than 1), removing a full edge scan. Larger fixed widths cause redundant in-bucket cascades that grow super-linearly with scale (the original average-edge-weight default was measured at 20–40× *slower* than the binary heap on 10k–20k-node graphs — the adaptive selector exists to make that failure mode impossible by default).
 - Parallel Delta-stepping is slower than the sequential variant at small scales (fixed machinery overhead, batches below the parallel threshold) but still ahead of the binary heap on the dense reference case (~1.7×). On the 20k-node showcase instance it is ~3× faster than the binary heap and ~2× faster than Dial's algorithm — but note that the early-exit optimisation shrinks the phase count so much that the *sequential* variant is currently the fastest implementation measured at that scale (the per-phase parallel machinery no longer pays off there). On sparse graphs (m ≈ 2–3n) the parallel variant also loses to the sequential one across thread counts.
@@ -561,6 +561,58 @@ cargo bench --bench dijkstra_bench -- reference
 Criterion will generate detailed HTML reports (including plots) under
 `target/criterion/`, which you can open in a browser for full performance
 breakdowns.
+
+### Measured Scaling (Plots)
+
+The plots below come from the `perf_sweep` example: for every sweep point it
+generates a fixed-seed random graph, parses it once, and times every
+implementation on the pre-built adjacency list (median of repeated runs,
+1 warm-up). The target is the BFS-farthest node from the source, so every
+implementation settles essentially the whole graph; density and weight-range
+points are medians over three seeds. Distances are cross-checked against the
+binary heap on every point, so every run doubles as a randomized correctness
+test. Measured on one Apple M1 Pro — absolute times are machine-dependent;
+the shapes and ratios are what matter. Reproduce with:
+
+```bash
+cargo run --release --example perf_sweep -- all
+gnuplot scripts/perf_plots.gp
+```
+
+![Time vs graph size](assets/size_sweep.svg)
+
+*Time vs graph size (density 0.1, weights 1..=100, log–log).* The bucket-based
+implementations and the binary heap form the leading pack; parallel
+Delta-stepping takes over at scale. The radix heap degrades super-linearly on
+these bounded-weight graphs (253 ms vs 14 ms for the binary heap at 20k
+nodes) — under audit investigation.
+
+![Time vs edge density](assets/density_sweep.svg)
+
+*Time vs edge density (n = 2000, weights 1..=100, log y).* Times grow
+sub-linearly with density and the curves are intentionally *not* smoothed
+into monotonicity: on denser graphs the diameter shrinks, so even the
+farthest target sits geodesically close and every implementation terminates
+early — a real effect of target queries, not measurement noise.
+
+![Time vs weight range](assets/weight_sweep.svg)
+
+*Time vs maximum edge weight (n = 1000, density 0.05, log–log).* The
+heap-based variants are flat (their cost depends on comparisons, not key
+magnitude). Dial's algorithm grows linearly with the distance range and
+disappears past its 10M bucket guard (`nan`); the adaptive Delta-stepping
+variants grow far more slowly because the bucket width widens with the
+range. The radix heap shows the opposite sensitivity: it is fast for large
+ranges but pathological for tiny ones (13× slower than the binary heap at
+weights 1..=10).
+
+![Thread scaling](assets/thread_sweep.svg)
+
+*Thread scaling (n = 20 000, density 0.1, weights 1..=100).* Parallel
+Delta-stepping improves ~2.4× from one to eight threads but stays above the
+sequential variant, whose per-phase machinery cost the parallel round
+structure does not amortise at this workload (sparse per-phase batches below
+the parallel threshold; see `ROADMAP.md`).
 
 ## Module Layout
 
