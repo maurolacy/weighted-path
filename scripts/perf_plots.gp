@@ -8,7 +8,7 @@
 # pages). The SVG terminal's point symbols rely on `currentColor`
 # indirection, which some viewers/sanitisers drop, leaving black markers.
 
-set terminal pngcairo size 900,540 background '#0d1117' font 'Arial,12'
+set terminal pngcairo size 900,540 noenhanced background '#0d1117' font 'Arial,12'
 
 set border lc rgb '#e6edf3'
 set xtics tc rgb '#e6edf3'
