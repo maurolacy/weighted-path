@@ -29,6 +29,30 @@ and the project follows Semantic Versioning.
   is `weight < Δ` / `weight >= Δ` (the doc comments previously said
   `<=` / `>`).
 
+### Changed
+
+- **Benchmark baselines fixed (AUDIT.md Section 5):** the `reference` and
+  `heap_comparison` groups timed the binary heap through
+  `find_shortest_path`, which re-parses the graph text and rebuilds the node
+  hash maps on every iteration, while every other implementation ran on a
+  pre-built adjacency list — ~98 % of the binary baseline's runtime was
+  parsing, inflating all published speedups (e.g. "~40×/130× faster than the
+  binary heap"). The binary heap now runs on the same pre-built adjacency
+  list as the rest, and parse-inclusive comparisons moved to a new
+  `end_to_end` group where every implementation pays for parsing equally.
+  README performance claims and tables were re-measured and corrected: with
+  honest baselines the small-scale picture is that binary, Dial and
+  delta-stepping are all in the same ballpark, with no implementation
+  dominating.
+- **The ~2 GB randomized showcase moved to its own bench target**
+  (`delta_showcase`, AUDIT.md Section 6): it no longer runs during
+  `cargo test --all-targets` (which previously timed out constructing the
+  graph), and its seed can be pinned via the `WEIGHTED_PATH_BENCH_SEED`
+  environment variable for reproducible before/after comparisons. By default
+  it still generates a fresh random instance per run (seed logged).
+- Graph generators shared by the bench targets moved into
+  `benches/support/mod.rs`.
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

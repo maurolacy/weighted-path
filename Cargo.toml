@@ -31,6 +31,10 @@ criterion = { version = "0.5", features = ["html_reports"] }
 name = "dijkstra_bench"
 harness = false
 
+[[bench]]
+name = "delta_showcase"
+harness = false
+
 [[example]]
 name = "delta_stress"
 path = "stress/delta_stress.rs"
