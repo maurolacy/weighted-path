@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is loosely inspired by [Keep a Changelog](https://keepachangelog.com/),
 and the project follows Semantic Versioning.
 
+## [Unreleased]
+
+### Fixed
+
+- Delta-stepping (both the sequential and the parallel variant) now relaxes
+  **zero-weight edges** correctly at every bucket width. Previously an edge of
+  weight 0 was silently skipped while the width was 1 (the starting width of
+  the adaptive mode, and the smallest fixed width): such an edge was neither
+  light (`weight < width`) nor heavy (`weight >= width`). At width 1 the
+  heavy pass now also relaxes weight-0 edges — as a worklist, so a node
+  improved back into the current bucket has its own edges relaxed again with
+  the better distance — while at larger widths they remain part of the light
+  pass, as before.
+- Corrected the weight parse error message: `parse_graph` has always accepted
+  weight `0` (weights are non-negative integers), but the error for
+  unparseable weights claimed a *positive* integer was expected.
+
+### Changed
+
+- The delta-stepping docs now state the weight contract explicitly: edge
+  weights may be any non-negative `u32`, and the light/heavy classification
+  is `weight < Δ` / `weight >= Δ` (the doc comments previously said
+  `<=` / `>`).
+
 ## [0.7.0] - 2026-12-29
 
 ### Added

@@ -260,7 +260,7 @@ The input file should follow this format:
 2. **Next N lines**: Node names (one per line).
 3. **Remaining lines**: Edges in the format `node1|node2|weight`.
    - `node1` and `node2` are node names (must match nodes defined above).
-   - `weight` is a positive integer representing the edge weight.
+   - `weight` is a non-negative integer representing the edge weight.
    - Edges are bidirectional.
 
 ### Example Input

@@ -1,1 +1,1 @@
-Graph processing error: Invalid weight 'abc' in edge 'A|B|abc' (expected a positive integer)
+Graph processing error: Invalid weight 'abc' in edge 'A|B|abc' (expected a non-negative integer)

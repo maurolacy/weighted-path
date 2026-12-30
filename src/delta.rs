@@ -4,7 +4,8 @@
 //! an alternative relaxation strategy. It is included because its bucket
 //! structure is what makes Dijkstra amenable to parallelisation; this module
 //! provides both a sequential baseline and a shared-memory parallel variant
-//! built on rayon.
+//! built on rayon. Edge weights may be any non-negative `u32`, including
+//! zero.
 
 use crate::dijkstra::find_shortest_path_with;
 use rayon::prelude::*;
@@ -13,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Delta-stepping implementation of Dijkstra's shortest path algorithm.
 ///
 /// Delta-stepping (Meyer & Sanders, 2003) generalises Dial's algorithm by
-/// splitting the edges into *light* edges (weight <= `delta`) and *heavy*
-/// edges (weight > `delta`), and keeping tentative distances in buckets of
+/// splitting the edges into *light* edges (weight < `delta`) and *heavy*
+/// edges (weight >= `delta`), and keeping tentative distances in buckets of
 /// width `delta`. Nodes whose tentative distances fall into the same bucket
 /// are processed together, and heavy edges are only relaxed once the current
 /// bucket has been exhausted. This structure is what makes the algorithm
@@ -63,7 +64,7 @@ pub fn dijkstra_delta(
 ///
 /// Unlike [`dijkstra_delta`], the width does **not** adapt during the run:
 /// any `delta >= 1` yields correct results, and the value only affects how
-/// edges are split into light (weight <= Δ) and heavy (weight > Δ) classes —
+/// edges are split into light (weight < Δ) and heavy (weight >= Δ) classes —
 /// where Δ is `delta` rounded up to the next power of two — and therefore the
 /// performance profile. Larger widths suit graphs with a huge distance range;
 /// on small-diameter graphs they cause redundant in-bucket work.
@@ -167,9 +168,11 @@ fn delta_core(
 
                 // Relax light edges (weight < delta_eff). Improvements always
                 // land in the current bucket or a later one, never behind it.
-                // When the width is 1 no edge can be light, so the scan is
-                // skipped entirely (weight-1 edges fall to the heavy pass,
-                // which relaxes them with the same final distances).
+                // When the width is 1 no positive-weight edge can be light, so
+                // the scan is skipped entirely; weight-1 edges fall to the
+                // heavy pass, which relaxes them with the same final
+                // distances, and zero-weight edges are covered there too (see
+                // the heavy pass below).
                 if relax_light {
                     for &(neighbour, weight) in &graph[node] {
                         if weight < width {
@@ -191,20 +194,34 @@ fn delta_core(
 
         // The bucket is empty: relax the heavy edges (weight >= delta_eff) of
         // the settled nodes. Heavy relaxations always land in later buckets,
-        // so they cannot interfere with the current phase. Stale duplicates
-        // are removed via the epoch stamps; any remaining duplicates are
-        // harmless: they re-relax with the node's final distance, which
-        // cannot improve anything.
-        for &node in &settled_buffer {
+        // so they cannot interfere with the current phase. The pass runs as a
+        // worklist: at width 1 the light class is empty except for weight-0
+        // edges (0 < 1), which the skipped light scan would never relax, so
+        // they are relaxed here as well; such an improvement re-enters the
+        // current bucket, and the improved node is appended to the worklist so
+        // its own edges are relaxed again with the better distance. Strict
+        // improvements keep the worklist finite. Stale duplicates are removed
+        // via the epoch stamps; any remaining duplicates are harmless: they
+        // re-relax with the node's final distance, which cannot improve
+        // anything.
+        let mut heavy_index = 0;
+        while heavy_index < settled_buffer.len() {
+            let node = settled_buffer[heavy_index];
+            heavy_index += 1;
             let node_distance = distances[node];
 
             for &(neighbour, weight) in &graph[node] {
-                if weight >= width {
+                if weight >= width || (width == 1 && weight == 0) {
                     let new_distance = node_distance + weight;
                     if new_distance < distances[neighbour] {
                         distances[neighbour] = new_distance;
                         previous[neighbour] = Some(node);
-                        push_to_bucket(&mut buckets, (new_distance >> shift) as usize, neighbour);
+                        let index = (new_distance >> shift) as usize;
+                        if index == phase {
+                            cascades += 1;
+                            settled_buffer.push(neighbour);
+                        }
+                        push_to_bucket(&mut buckets, index, neighbour);
                     }
                 }
             }
@@ -585,33 +602,59 @@ fn delta_parallel_core(
 
         // Heavy pass happens next.
         //
-        // The bucket is empty: relax the heavy edges (weight > delta_eff) of
+        // The bucket is empty: relax the heavy edges (weight >= delta_eff) of
         // the settled nodes in parallel. Heavy relaxations always land in
-        // later buckets, so they cannot interfere with the current phase.
+        // later buckets, so they cannot interfere with the current phase. At
+        // width 1 the light class is empty except for weight-0 edges (0 < 1),
+        // which the skipped light scan would never relax, so
+        // `relax_heavy_node` relaxes them here as well; an improvement that
+        // re-enters the current bucket re-queues its target for another heavy
+        // round, so the improved node's own edges are relaxed again with the
+        // better distance (strict improvements keep the rounds finite).
         // Stale duplicates are removed via the epoch stamps; any remaining
         // duplicates are harmless: they re-relax with the node's final
         // distance, which cannot improve anything.
-        let heavy_insertions: Insertions = if settled_all.len() >= PARALLEL_THRESHOLD {
-            std::mem::take(&mut settled_all)
-                .par_iter()
-                .fold(Vec::new, |mut acc, &node| {
-                    relax_heavy_node(&state, graph, node, width, shift, &mut acc);
-                    acc
-                })
-                .reduce(Vec::new, |mut a, b| {
-                    a.extend(b);
-                    a
-                })
-        } else {
-            let mut acc = Vec::new();
-            for node in std::mem::take(&mut settled_all) {
-                relax_heavy_node(&state, graph, node, width, shift, &mut acc);
+        let mut pending: Vec<usize> = std::mem::take(&mut settled_all);
+        loop {
+            if pending.is_empty() {
+                break;
             }
-            acc
-        };
+            let heavy_insertions: Insertions = if pending.len() >= PARALLEL_THRESHOLD {
+                pending
+                    .par_iter()
+                    .fold(Vec::new, |mut acc, &node| {
+                        relax_heavy_node(&state, graph, node, width, shift, &mut acc);
+                        acc
+                    })
+                    .reduce(Vec::new, |mut a, b| {
+                        a.extend(b);
+                        a
+                    })
+            } else {
+                let mut acc = Vec::new();
+                for node in &pending {
+                    relax_heavy_node(&state, graph, *node, width, shift, &mut acc);
+                }
+                acc
+            };
 
-        for (bucket_index, node) in heavy_insertions {
-            push_to_bucket(&mut buckets, bucket_index, node);
+            // Single-threaded merge of the round's insertions. Re-entries into
+            // the current bucket (only possible for zero-weight edges at
+            // width 1) are re-queued for another heavy round.
+            let mut requeue: Vec<usize> = Vec::new();
+            for (bucket_index, node) in heavy_insertions {
+                if bucket_index == phase {
+                    cascades += 1;
+                    buckets[phase].push(node);
+                    requeue.push(node);
+                } else {
+                    push_to_bucket(&mut buckets, bucket_index, node);
+                }
+            }
+            if requeue.is_empty() {
+                break;
+            }
+            pending = requeue;
         }
 
         phase += 1;
@@ -744,6 +787,11 @@ fn relax_light_node(
 }
 
 /// Relax the heavy edges (weight >= `width`) of one node.
+///
+/// At width 1 the light class is empty except for weight-0 edges (0 < 1),
+/// which the skipped light scan would never relax, so they are relaxed here
+/// as well; their improvements re-enter the current bucket and are turned
+/// into a re-queue by the caller's merge step.
 fn relax_heavy_node(
     state: &[AtomicU64],
     graph: &[Vec<(usize, u32)>],
@@ -753,7 +801,7 @@ fn relax_heavy_node(
     insertions: &mut Insertions,
 ) {
     for &(neighbour, weight) in &graph[node] {
-        if weight >= width {
+        if weight >= width || (width == 1 && weight == 0) {
             try_relax(state, node, neighbour, weight, shift, insertions);
         }
     }
@@ -1274,10 +1322,11 @@ mod tests {
         }
     }
 
-    /// Ready to enable once non-negative weights are supported. If zero
-    /// weights are rejected instead, replace with a rejection test.
+    /// Regression test for AUDIT.md Section 1: zero-weight edges used to be
+    /// silently skipped at width 1 (the starting width of adaptive mode and
+    /// the smallest fixed width), because they were neither light
+    /// (`weight < width`) nor heavy (`weight >= width`).
     #[test]
-    #[ignore = "AUDIT.md: zero-weight edges are skipped at width 1 (unignore once fixed)"]
     fn test_zero_weight_at_delta_one_regression() {
         let graph = vec![vec![(1, 5), (2, 1)], vec![], vec![(1, 0)]];
         assert_eq!(dijkstra_delta_with_delta(0, 1, &graph, 1).1, Some(1));
@@ -1288,15 +1337,114 @@ mod tests {
         assert_eq!(dijkstra_delta(0, 1, &graph).1, Some(1));
         assert_eq!(dijkstra_delta_parallel(0, 1, &graph).1, Some(1));
 
-        let lines = vec!["3", "A", "B", "C", "A|B|5", "A|C|1", "C|B|0"];
+        // Parser-level repro (AUDIT.md Section 1): the wrapper targets the
+        // last node (C), whose optimal distance 5 is only reachable via the
+        // zero-weight B|C|0 edge. Before the fix, delta missed that edge at
+        // width 1 and returned Some(9) (the direct A|C|9 edge).
+        let lines = vec!["3", "A", "B", "C", "A|B|5", "A|C|9", "B|C|0"];
         assert_eq!(
             find_shortest_path_delta(lines.clone()),
-            Ok(("A-C-B".to_string(), Some(1)))
+            Ok(("A-B-C".to_string(), Some(5)))
         );
         assert_eq!(
             find_shortest_path_delta_parallel(lines),
-            Ok(("A-C-B".to_string(), Some(1)))
+            Ok(("A-B-C".to_string(), Some(5)))
         );
+    }
+
+    #[test]
+    fn test_zero_weight_cycles_terminate() {
+        // Zero-weight cycles must terminate (relaxation only happens on
+        // strict improvements) and must produce correct distances and valid
+        // predecessor chains at every width — including width 1, where zero
+        // edges are relaxed by the heavy pass worklist instead of the light
+        // scan.
+        let graph = vec![
+            vec![(1, 0), (3, 10)], // 0 -> 1 (0), 0 -> 3 (10)
+            vec![(2, 0)],          // 1 -> 2 (0)
+            vec![(1, 0), (3, 7)],  // 2 -> 1 (0, cycle back), 2 -> 3 (7)
+            vec![],                // node 3
+        ];
+
+        let (_, expected) = dijkstra_binary(0, 3, &graph);
+        assert_eq!(expected, Some(7));
+
+        for delta in [1u32, 2, 4, 16] {
+            let (seq_path, seq_dist) = dijkstra_delta_with_delta(0, 3, &graph, delta);
+            let (par_path, par_dist) = dijkstra_delta_parallel_with_delta(0, 3, &graph, delta);
+            assert_eq!(seq_dist, Some(7), "sequential delta={delta}");
+            assert_eq!(par_dist, Some(7), "parallel delta={delta}");
+            assert_valid_shortest_path(&graph, 0, 3, &seq_path, seq_dist);
+            assert_valid_shortest_path(&graph, 0, 3, &par_path, par_dist);
+        }
+
+        // Adaptive mode starts at width 1, so it exercises the same path.
+        let (seq_path, seq_dist) = dijkstra_delta(0, 3, &graph);
+        let (par_path, par_dist) = dijkstra_delta_parallel(0, 3, &graph);
+        assert_eq!(seq_dist, Some(7));
+        assert_eq!(par_dist, Some(7));
+        assert_valid_shortest_path(&graph, 0, 3, &seq_path, seq_dist);
+        assert_valid_shortest_path(&graph, 0, 3, &par_path, par_dist);
+
+        // A zero-weight edge into an already-settled region must not loop:
+        // every node reachable only through the cycle still settles.
+        let cyclic = vec![
+            vec![(1, 0), (2, 0)], // 0 -> 1 (0), 0 -> 2 (0)
+            vec![(2, 0), (3, 5)], // 1 -> 2 (0), 1 -> 3 (5)
+            vec![(1, 0), (3, 2)], // 2 -> 1 (0), 2 -> 3 (2)
+            vec![],
+        ];
+        let (_, dist_bin) = dijkstra_binary(0, 3, &cyclic);
+        let (_, dist_seq) = dijkstra_delta(0, 3, &cyclic);
+        let (_, dist_par) = dijkstra_delta_parallel(0, 3, &cyclic);
+        assert_eq!(dist_bin, Some(2));
+        assert_eq!(dist_seq, dist_bin, "sequential vs binary (zero cycle)");
+        assert_eq!(dist_par, dist_bin, "parallel vs binary (zero cycle)");
+    }
+
+    #[test]
+    fn test_zero_weight_random_cross_check() {
+        // Randomized graphs whose weights include 0: all variants must match
+        // the binary heap at fixed width 1 (where zero edges take the heavy
+        // worklist path), at a larger fixed width, and in adaptive mode.
+        for seed in 0..8u64 {
+            let mut rng = fastrand::Rng::with_seed(seed + 900);
+            let num_nodes = 120;
+            let mut graph = vec![Vec::new(); num_nodes];
+            for i in 0..num_nodes {
+                for j in (i + 1)..num_nodes {
+                    if rng.f64() < 0.04 {
+                        let weight = rng.u32(0..=50);
+                        graph[i].push((j, weight));
+                        graph[j].push((i, weight));
+                    }
+                }
+            }
+
+            for &end in &[num_nodes / 4, num_nodes / 2, num_nodes - 1] {
+                let (_, dist_bin) = dijkstra_binary(0, end, &graph);
+                let (_, dist_w1) = dijkstra_delta_with_delta(0, end, &graph, 1);
+                let (_, dist_w8) = dijkstra_delta_with_delta(0, end, &graph, 8);
+                let (_, dist_ad) = dijkstra_delta(0, end, &graph);
+                let (_, dist_par) = dijkstra_delta_parallel(0, end, &graph);
+                assert_eq!(
+                    dist_w1, dist_bin,
+                    "fixed Δ=1 vs binary, seed={seed}, end={end}"
+                );
+                assert_eq!(
+                    dist_w8, dist_bin,
+                    "fixed Δ=8 vs binary, seed={seed}, end={end}"
+                );
+                assert_eq!(
+                    dist_ad, dist_bin,
+                    "adaptive vs binary, seed={seed}, end={end}"
+                );
+                assert_eq!(
+                    dist_par, dist_bin,
+                    "parallel vs binary, seed={seed}, end={end}"
+                );
+            }
+        }
     }
 
     #[test]

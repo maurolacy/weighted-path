@@ -282,7 +282,7 @@ pub fn parse_graph<'a>(
         // Validate weight
         let weight = weight_str.parse::<u32>().map_err(|_| {
             format!(
-                "Invalid weight '{}' in edge '{}|{}|{}' (expected a positive integer)",
+                "Invalid weight '{}' in edge '{}|{}|{}' (expected a non-negative integer)",
                 weight_str, node_1, node_2, weight_str
             )
         })?;
@@ -770,6 +770,38 @@ mod tests {
         let result = find_shortest_path(input);
         // Should work, but the last edge will overwrite the first
         assert_eq!(result, Ok(("A-B".to_string(), Some(3))));
+    }
+
+    #[test]
+    fn test_zero_weight_edges_all_implementations() {
+        // Zero-weight edges are supported crate-wide: every implementation
+        // must agree on a graph whose optimum requires a weight-0 edge.
+        // (Delta-stepping historically could not: at width 1 a zero-weight
+        // edge was neither light nor heavy. See AUDIT.md Section 1.)
+        let graph = vec![
+            vec![(1, 5), (2, 9)],
+            vec![(0, 5), (2, 0)],
+            vec![(0, 9), (1, 0)],
+        ];
+        // dist(2) = 5 via 0 -> 1 -> 2 (5 + 0); the direct edge costs 9.
+        let expected = Some(5);
+
+        use crate::delta::{dijkstra_delta, dijkstra_delta_parallel};
+        for (name, dist) in [
+            ("binary", dijkstra_binary(0, 2, &graph).1),
+            ("fib_safe", dijkstra_fibonacci(0, 2, &graph).1),
+            ("fib_unsafe", dijkstra_fibonacci_unsafe(0, 2, &graph).1),
+            ("pairing", dijkstra_pairing(0, 2, &graph).1),
+            ("radix", dijkstra_radix(0, 2, &graph).1),
+            ("dial", dijkstra_dial(0, 2, &graph).1),
+            ("delta", dijkstra_delta(0, 2, &graph).1),
+            ("delta_par", dijkstra_delta_parallel(0, 2, &graph).1),
+        ] {
+            assert_eq!(
+                dist, expected,
+                "implementation {name} wrong on zero-weight graph"
+            );
+        }
     }
 
     #[test]
