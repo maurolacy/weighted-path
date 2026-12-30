@@ -7,6 +7,12 @@ and the project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.7.4] - 2026-12-31
+
+### Fixed
+
+- Switch to black background, noenhanced output, and png format for performance plots.
+
 ## [0.7.3] - 2026-12-30
 
 ### Added
