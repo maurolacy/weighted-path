@@ -7,18 +7,34 @@ and the project follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Delta-stepping bucket storage no longer grows with the distance range.
+  Previously the buckets were a dense `Vec` indexed by the absolute bucket
+  number, so a single huge edge weight at Δ = 1 allocated one empty bucket
+  header (~24 bytes) per distance unit before the adaptive width ever had a
+  chance to widen: a weight of 10⁸ implied ~2.4 GB, a weight near u32::MAX
+  far more — an availability/OOM risk for perfectly legal weights. Buckets
+  now live in a small dense array (indices below a fixed cap, the common
+  case) plus a sparse map that only holds *occupied* buckets, both drivers
+  jump directly to the next occupied bucket instead of scanning empty ones,
+  and empty phases still feed the adaptive width tracker. Bucket memory is
+  now bounded by the fixed cap plus the number of occupied buckets, never
+  by the distance range. Verified against the binary heap on huge-weight
+  chains, and a near-u32-weight edge with an unreachable target now
+  completes at sub-MB peak RSS instead of tens of GB of allocations.
+
 ### Changed
 
 - The randomized showcase bench target was renamed from `delta_showcase` to
   `delta_bench` (run it with `cargo bench --bench delta_bench`). Its
   criterion group and results directory remain `randomized`.
-
-### Fixed
-
 - `cargo bench --bench delta_bench -- --list` now prints the benchmark IDs
   instantly, without generating the ~2 GB showcase graph: Criterion's native
   list mode executes all the setup code around the registrations, which here
-  meant the full graph construction even for a plain listing.
+  meant the full graph construction even for a plain listing. The listing
+  honours the same positional filter (a regular expression, or an exact
+  match under `--exact`) and output format as Criterion itself.
 
 ## [0.7.1] - 2026-12-30
 
@@ -46,7 +62,7 @@ and the project follows Semantic Versioning.
 
 ### Changed
 
-- **Benchmark baselines fixed (AUDIT.md Section 5):** the `reference` and
+- **Benchmark baselines fixed:** the `reference` and
   `heap_comparison` groups timed the binary heap through
   `find_shortest_path`, which re-parses the graph text and rebuilds the node
   hash maps on every iteration, while every other implementation ran on a
@@ -60,15 +76,14 @@ and the project follows Semantic Versioning.
   delta-stepping are all in the same ballpark, with no implementation
   dominating.
 - **The ~2 GB randomized showcase moved to its own bench target**
-  (`delta_showcase`, AUDIT.md Section 6): it no longer runs during
-  `cargo test --all-targets` (which previously timed out constructing the
-  graph), and its seed can be pinned via the `WEIGHTED_PATH_BENCH_SEED`
-  environment variable for reproducible before/after comparisons. By default
-  it still generates a fresh random instance per run (seed logged).
+  (`delta_showcase`): it no longer runs during `cargo test --all-targets`
+  (which previously timed out constructing the graph), and its seed can be
+  pinned via the `WEIGHTED_PATH_BENCH_SEED` environment variable for
+  reproducible before/after comparisons. By default it still generates a
+  fresh random instance per run (seed logged).
 - Graph generators shared by the bench targets moved into
   `benches/support/mod.rs`.
-- **Parallel Delta-stepping internal improvements** (AUDIT.md Sections 4, 7a,
-  7c, 8b):
+- **Parallel Delta-stepping internal improvements**:
   - the adaptive width tracker now receives the *deduplicated* settled count
     per phase (previously raw batch entries, including stale duplicates, were
     counted), matching what the sequential variant reports;

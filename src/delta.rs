@@ -9,6 +9,7 @@
 
 use crate::dijkstra::find_shortest_path_with;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Delta-stepping implementation of Dijkstra's shortest path algorithm.
@@ -32,7 +33,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// width simply stays at Δ = 1, which measurements show is optimal there.
 ///
 /// Time complexity: `O(V + E + C / delta)` bucket operations plus the
-/// relaxation work, where `C` is the maximum tentative distance.
+/// relaxation work, where `C` is the maximum tentative distance. Bucket
+/// memory is bounded by `DENSE_CAP` slot headers plus the touched sparse
+/// buckets — never by the distance range.
 ///
 /// # Example
 ///
@@ -118,13 +121,14 @@ fn delta_core(
 
     // Bucket i holds nodes whose tentative distance lies in
     // [i * delta_eff, (i + 1) * delta_eff), where delta_eff = 1 << shift;
-    // bucket indices are computed with a bit shift. Buckets are created on
-    // demand. In adaptive mode the width starts at Δ = 1.
+    // bucket indices are computed with a bit shift. Bucket memory is bounded
+    // (see `Buckets`), so huge distance ranges cannot blow it up. In
+    // adaptive mode the width starts at Δ = 1.
     let adaptive = fixed_shift.is_none();
     let mut shift = fixed_shift.unwrap_or(0);
     let mut width = (1u64 << shift) as u32;
 
-    let mut buckets: Vec<Vec<usize>> = vec![vec![start]];
+    let mut buckets = Buckets::new(start);
     let mut batch_buffer: Vec<usize> = Vec::new();
     let mut settled_buffer: Vec<usize> = Vec::new();
     let mut settled_epoch = vec![usize::MAX; num_nodes];
@@ -136,12 +140,15 @@ fn delta_core(
 
     let mut phase: usize = 0;
 
-    'phases: while phase < buckets.len() {
-        if buckets[phase].is_empty() {
-            phase += 1;
-            epoch += 1;
-            continue;
-        }
+    'phases: loop {
+        // Jump directly to the next occupied bucket: every index below
+        // `phase` is fully processed (or holds stale entries that are
+        // intentionally skipped), and empty buckets cost at most a cheap
+        // emptiness check, so there is no need to iterate them one by one.
+        phase = match buckets.next_key(phase) {
+            Some(key) => key,
+            None => break,
+        };
 
         // Process the current bucket until it is empty. Light-edge
         // relaxations may re-insert nodes into this bucket with improved
@@ -150,12 +157,7 @@ fn delta_core(
         let mut cascades: usize = 0;
         let relax_light = width > 1;
 
-        while !buckets[phase].is_empty() {
-            // Swap the bucket out so the batch's buffer capacity is reused
-            // on the next round.
-            batch_buffer.clear();
-            std::mem::swap(&mut batch_buffer, &mut buckets[phase]);
-
+        while buckets.take_batch(phase, &mut batch_buffer) {
             for &node in &batch_buffer {
                 let node_distance = distances[node];
 
@@ -184,7 +186,7 @@ fn delta_core(
                                 if index == phase {
                                     cascades += 1;
                                 }
-                                push_to_bucket(&mut buckets, index, neighbour);
+                                buckets.push(index, neighbour);
                             }
                         }
                     }
@@ -232,7 +234,7 @@ fn delta_core(
                             cascades += 1;
                             settled_buffer.push(neighbour);
                         }
-                        push_to_bucket(&mut buckets, index, neighbour);
+                        buckets.push(index, neighbour);
                     }
                 }
             }
@@ -280,12 +282,23 @@ fn delta_core(
     (path, Some(distances[end]))
 }
 
-/// Push a node into the given bucket, creating buckets on demand.
-fn push_to_bucket(buckets: &mut Vec<Vec<usize>>, index: usize, node: usize) {
-    while buckets.len() <= index {
-        buckets.push(Vec::new());
-    }
-    buckets[index].push(node);
+/// Doubles the bucket width (see [`Buckets::widen`]); the phase index halves
+/// accordingly.
+fn widen_buckets(buckets: &mut Buckets, phase: &mut usize) {
+    buckets.widen();
+    *phase /= 2;
+}
+
+/// Halves the bucket width (see [`Buckets::narrow`]); the phase index doubles
+/// accordingly.
+fn narrow_buckets(
+    buckets: &mut Buckets,
+    phase: &mut usize,
+    old_shift: u32,
+    dist: impl Fn(usize) -> u32,
+) {
+    buckets.narrow(old_shift, dist);
+    *phase *= 2;
 }
 
 /// Outcome of the adaptive bucket-width tracker at the end of a phase.
@@ -360,47 +373,6 @@ impl AdaptiveWidth {
     }
 }
 
-/// Double the bucket width by merging each pair of adjacent buckets
-/// (buckets `2j` and `2j + 1` become bucket `j`); the phase index halves
-/// accordingly. Every pending node keeps a bucket at or after the new phase,
-/// so the phase-order invariant is preserved.
-fn widen_buckets(buckets: &mut Vec<Vec<usize>>, phase: &mut usize) {
-    let old = std::mem::take(buckets);
-    buckets.reserve(old.len().div_ceil(2));
-    for (i, bucket) in old.into_iter().enumerate() {
-        let target = i / 2;
-        if target == buckets.len() {
-            buckets.push(bucket);
-        } else {
-            buckets[target].extend(bucket);
-        }
-    }
-    *phase /= 2;
-}
-
-/// Halve the bucket width by splitting each bucket: a node with distance `d`
-/// in old bucket `j` moves to new bucket `2j + bit`, where `bit` is bit
-/// `old_shift - 1` of `d`. The phase index doubles accordingly.
-fn narrow_buckets(
-    buckets: &mut Vec<Vec<usize>>,
-    phase: &mut usize,
-    old_shift: u32,
-    dist: impl Fn(usize) -> u32,
-) {
-    let old = std::mem::take(buckets);
-    buckets.reserve(2 * old.len());
-    for (j, bucket) in old.into_iter().enumerate() {
-        let base = 2 * j;
-        buckets.push(Vec::new());
-        buckets.push(Vec::new());
-        for node in bucket {
-            let bit = ((dist(node) >> (old_shift - 1)) & 1) as usize;
-            buckets[base + bit].push(node);
-        }
-    }
-    *phase *= 2;
-}
-
 /// Number of shift bits for the bucket width: `delta` rounded up to the next
 /// power of two (clamped to 2^31 so the shift stays in range for u32
 /// distances).
@@ -409,9 +381,143 @@ fn bucket_shift(delta: u32) -> u32 {
     32 - (delta - 1).leading_zeros()
 }
 
-/// Choose a default bucket width.
+/// Bucket storage for the Delta-stepping drivers.
 ///
-/// The safest default is the finest granularity, Δ = 1: every edge is then
+/// Bucket indices below [`DENSE_CAP`] live in a dense array (plain indexed
+/// `Vec` pushes — the common case, since adaptive widths keep indices small);
+/// indices at or above the cap live in a sparse map that only holds touched
+/// buckets. Memory is therefore bounded by `DENSE_CAP` slot headers plus the
+/// touched sparse buckets — never by the distance range, so a single huge
+/// edge weight cannot materialise one bucket header per distance unit.
+struct Buckets {
+    dense: Vec<Vec<usize>>,
+    sparse: BTreeMap<usize, Vec<usize>>,
+}
+
+/// Bucket indices below this live in the dense array. The cap bounds the
+/// dense allocation (~1.5 MB of slot headers) while keeping the common case
+/// on plain Vec pushes; larger indices (huge distance ranges at fine widths)
+/// spill into the sparse map. As the adaptive width grows, indices shrink
+/// and entries migrate back into the dense array.
+const DENSE_CAP: usize = 1 << 16;
+
+impl Buckets {
+    /// A bucket storage holding only the start node in bucket 0.
+    fn new(start: usize) -> Self {
+        let mut buckets = Buckets {
+            dense: Vec::new(),
+            sparse: BTreeMap::new(),
+        };
+        buckets.push(0, start);
+        buckets
+    }
+
+    /// Inserts `node` into bucket `index`, creating it on demand.
+    fn push(&mut self, index: usize, node: usize) {
+        if index < DENSE_CAP {
+            if index >= self.dense.len() {
+                self.dense.resize(index + 1, Vec::new());
+            }
+            self.dense[index].push(node);
+        } else {
+            self.sparse.entry(index).or_default().push(node);
+        }
+    }
+
+    /// The smallest occupied bucket index `>= from`, or `None` if none.
+    /// Empty slots left behind by drained buckets are skipped; the dense
+    /// scan is bounded by `DENSE_CAP`.
+    fn next_key(&self, from: usize) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        if from < self.dense.len() {
+            for (offset, slot) in self.dense[from..].iter().enumerate() {
+                if !slot.is_empty() {
+                    best = Some(from + offset);
+                    break;
+                }
+            }
+        }
+        // All sparse keys are >= DENSE_CAP (see `push`/`widen`/`narrow`).
+        let sparse_from = from.max(DENSE_CAP);
+        if let Some((&key, _)) = self.sparse.range(sparse_from..).next()
+            && best.is_none_or(|b| key < b)
+        {
+            best = Some(key);
+        }
+        best
+    }
+
+    /// Moves the current content of bucket `index` into `scratch`,
+    /// *replacing* whatever `scratch` held, and leaves the slot itself in
+    /// place (empty). Both the slot's and `scratch`'s allocated capacities
+    /// are retained across rounds: clearing keeps `scratch`'s buffer and
+    /// moving the elements out keeps the slot's. This is safe for any
+    /// incoming `scratch` state — a leftover batch from an earlier round
+    /// must not be swapped back into the bucket, which would ping-pong
+    /// between the two buffers forever. Returns `false` if the bucket is
+    /// absent or already empty.
+    fn take_batch(&mut self, index: usize, scratch: &mut Vec<usize>) -> bool {
+        let slot = if index < self.dense.len() {
+            Some(&mut self.dense[index])
+        } else {
+            self.sparse.get_mut(&index)
+        };
+        match slot {
+            Some(slot) if !slot.is_empty() => {
+                scratch.clear();
+                scratch.append(slot);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Doubles the bucket width by halving every bucket index (bucket `i`
+    /// becomes bucket `i / 2`). Every pending node keeps a bucket at or
+    /// after the new phase, so the phase-order invariant is preserved.
+    /// Entries that fall below the dense cap migrate into the dense array.
+    fn widen(&mut self) {
+        let old = std::mem::take(&mut self.dense);
+        self.dense = Vec::with_capacity(old.len().div_ceil(2));
+        for (i, bucket) in old.into_iter().enumerate() {
+            let target = i / 2;
+            if target == self.dense.len() {
+                self.dense.push(bucket);
+            } else {
+                self.dense[target].extend(bucket);
+            }
+        }
+        let old = std::mem::take(&mut self.sparse);
+        for (key, bucket) in old {
+            let target = key / 2;
+            if target < DENSE_CAP {
+                if target >= self.dense.len() {
+                    self.dense.resize(target + 1, Vec::new());
+                }
+                self.dense[target].extend(bucket);
+            } else {
+                self.sparse.entry(target).or_default().extend(bucket);
+            }
+        }
+    }
+
+    /// Halves the bucket width by re-placing every node at
+    /// `distance >> (old_shift - 1)`. Computing the target index from the
+    /// node's *current* distance (rather than from the old bucket's index)
+    /// places stale entries — nodes whose distance improved after they were
+    /// bucketed — consistently as well.
+    fn narrow(&mut self, old_shift: u32, dist: impl Fn(usize) -> u32) {
+        let old_dense = std::mem::take(&mut self.dense);
+        let old_sparse = std::mem::take(&mut self.sparse);
+        for bucket in old_dense.into_iter().chain(old_sparse.into_values()) {
+            for node in bucket {
+                let index = (dist(node) >> (old_shift - 1)) as usize;
+                self.push(index, node);
+            }
+        }
+    }
+}
+
 /// Insertions collected during a parallel round: `(bucket_index, node)`.
 type Insertions = Vec<(usize, usize)>;
 
@@ -504,13 +610,13 @@ fn delta_parallel_core(
 
     // Bucket i holds nodes whose tentative distance lies in
     // [i * delta_eff, (i + 1) * delta_eff), where delta_eff = 1 << shift;
-    // bucket indices are computed with a bit shift. Buckets are created on
-    // demand. In adaptive mode the width starts at Δ = 1.
+    // bucket indices are computed with a bit shift. Bucket memory is bounded
+    // (see `Buckets`). In adaptive mode the width starts at Δ = 1.
     let adaptive = fixed_shift.is_none();
     let mut shift = fixed_shift.unwrap_or(0);
     let mut width = (1u64 << shift) as u32;
 
-    let mut buckets: Vec<Vec<usize>> = vec![vec![start]];
+    let mut buckets = Buckets::new(start);
     let mut batch_buffer: Vec<usize> = Vec::new();
     let mut settled_epoch = vec![usize::MAX; num_nodes];
     // Monotone stamp for the settled dedup: bumped on every phase and on
@@ -521,12 +627,12 @@ fn delta_parallel_core(
     let mut phase: usize = 0;
     let mut settled_all: Vec<usize> = Vec::new();
 
-    'phases: while phase < buckets.len() {
-        if buckets[phase].is_empty() {
-            phase += 1;
-            epoch += 1;
-            continue;
-        }
+    'phases: loop {
+        // Jump directly to the next occupied bucket (see `delta_core`).
+        phase = match buckets.next_key(phase) {
+            Some(key) => key,
+            None => break,
+        };
 
         // Drain the current bucket in parallel rounds. Each round relaxes
         // the light edges of every node in the batch concurrently; improved
@@ -534,21 +640,19 @@ fn delta_parallel_core(
         // and the fold/reduce boundary acts as the barrier between rounds.
         let mut cascades: usize = 0;
         let relax_light = width > 1;
-        loop {
-            if buckets[phase].is_empty() {
-                break;
-            }
-            // Swap the bucket out so the batch's buffer capacity is reused on
-            // the next round.
-            batch_buffer.clear();
-            std::mem::swap(&mut batch_buffer, &mut buckets[phase]);
-
+        while buckets.take_batch(phase, &mut batch_buffer) {
             let (insertions, settled): (Insertions, Vec<usize>) = if !relax_light {
                 // Width 1: no edge can be light (weight-0 edges are relaxed
                 // by the heavy pass instead), so a Rayon round here would
                 // perform no relaxation and only shuffle nodes between
-                // buffers. Hand the batch over as the settled set directly.
-                (Insertions::new(), std::mem::take(&mut batch_buffer))
+                // buffers. Record the batch as settled directly.
+                for &node in &batch_buffer {
+                    if settled_epoch[node] != epoch {
+                        settled_epoch[node] = epoch;
+                        settled_all.push(node);
+                    }
+                }
+                (Insertions::new(), Vec::new())
             } else if batch_buffer.len() >= PARALLEL_THRESHOLD {
                 batch_buffer
                     .par_iter()
@@ -593,9 +697,9 @@ fn delta_parallel_core(
             for (bucket_index, node) in insertions {
                 if bucket_index == phase {
                     cascades += 1;
-                    buckets[phase].push(node);
+                    buckets.push(phase, node);
                 } else {
-                    push_to_bucket(&mut buckets, bucket_index, node);
+                    buckets.push(bucket_index, node);
                 }
             }
         }
@@ -665,10 +769,10 @@ fn delta_parallel_core(
             for (bucket_index, node) in heavy_insertions {
                 if bucket_index == phase {
                     cascades += 1;
-                    buckets[phase].push(node);
+                    buckets.push(phase, node);
                     requeue.push(node);
                 } else {
-                    push_to_bucket(&mut buckets, bucket_index, node);
+                    buckets.push(bucket_index, node);
                 }
             }
             if requeue.is_empty() {
@@ -1537,6 +1641,160 @@ mod tests {
             assert_eq!(da, expected, "adaptive sequential, end={end}");
             assert_eq!(dap, expected, "adaptive parallel, end={end}");
         }
+    }
+
+    #[test]
+    fn test_sparse_huge_distance_single_edge() {
+        // AUDIT.md Section 2: a single huge-weight edge used to allocate one
+        // empty Vec per bucket index (~24 bytes each), so a weight of 10^8
+        // implied ~2.4 GB of bucket headers before any processing. Bucket
+        // memory is now bounded (dense cap + touched sparse buckets).
+        let graph = vec![vec![(1, 50_000_000)], vec![]];
+        let (path, dist) = dijkstra_delta(0, 1, &graph);
+        assert_eq!(dist, Some(50_000_000));
+        assert_eq!(path, vec![0, 1]);
+        let (path, dist) = dijkstra_delta_parallel(0, 1, &graph);
+        assert_eq!(dist, Some(50_000_000));
+        assert_eq!(path, vec![0, 1]);
+
+        // Unreachable target past a huge edge: must complete and return None.
+        let graph = vec![vec![(1, 50_000_000)], vec![], vec![]];
+        assert_eq!(dijkstra_delta(0, 2, &graph).1, None);
+        assert_eq!(dijkstra_delta_parallel(0, 2, &graph).1, None);
+    }
+
+    #[test]
+    #[allow(clippy::needless_range_loop)]
+    fn test_sparse_huge_distance_chain_matches_binary() {
+        // A chain with ~10^6-weight hops: distances reach ~10^8 while only a
+        // few hundred buckets are ever touched, and the adaptive width grows
+        // across the quiet phases (migrating entries between the dense and
+        // sparse bucket regions). Every variant must match the binary heap.
+        let n = 300;
+        let mut graph = vec![Vec::new(); n];
+        let mut rng = fastrand::Rng::with_seed(7);
+        for i in 0..n - 1 {
+            graph[i].push((i + 1, rng.u32(500_000..=1_000_000)));
+            if i + 7 < n {
+                graph[i].push((i + 7, rng.u32(1_000_000..=3_000_000)));
+            }
+        }
+        for end in &[n / 2, n - 1] {
+            let (_, expected) = dijkstra_binary(0, *end, &graph);
+            for delta in [1u32, 4096, 1 << 20] {
+                assert_eq!(
+                    dijkstra_delta_with_delta(0, *end, &graph, delta).1,
+                    expected,
+                    "sequential delta={delta}, end={end}"
+                );
+                assert_eq!(
+                    dijkstra_delta_parallel_with_delta(0, *end, &graph, delta).1,
+                    expected,
+                    "parallel delta={delta}, end={end}"
+                );
+            }
+            assert_eq!(
+                dijkstra_delta(0, *end, &graph).1,
+                expected,
+                "adaptive, end={end}"
+            );
+            assert_eq!(
+                dijkstra_delta_parallel(0, *end, &graph).1,
+                expected,
+                "adaptive parallel, end={end}"
+            );
+        }
+    }
+
+    /// Round-trip checks for the bucket storage itself, crossing the
+    /// dense/sparse boundary: `next_key` iterates occupied buckets in order,
+    /// `take_batch` yields every node exactly once, and a widen/narrow round
+    /// trip restores every node to its original bucket.
+    #[test]
+    fn test_buckets_struct_invariants() {
+        let shift = 4u32; // width 16
+        // Distances chosen so that `distance >> shift` straddles the dense
+        // cap: the first nodes land just below DENSE_CAP (dense region) and
+        // the later ones just above it (sparse region).
+        let distance = |node: usize| (DENSE_CAP as u32 * 16) - (300 * 16) + (node as u32) * 37;
+        let bucket_of = |node: usize| (distance(node) >> shift) as usize;
+
+        let mut buckets = Buckets {
+            dense: Vec::new(),
+            sparse: BTreeMap::new(),
+        };
+        let nodes: Vec<usize> = (0..200).collect();
+        for &node in &nodes {
+            buckets.push(bucket_of(node), node); // straddles the dense cap
+        }
+        buckets.push((4_000_000u32 >> shift) as usize, 999); // deep sparse region
+
+        // next_key walks every occupied bucket in strictly increasing order.
+        let mut seen: Vec<usize> = Vec::new();
+        let mut from = 0usize;
+        while let Some(key) = buckets.next_key(from) {
+            assert!(
+                seen.last().is_none_or(|&last| key > last),
+                "next_key must be strictly increasing"
+            );
+            seen.push(key);
+            from = key + 1;
+        }
+        assert!(!seen.is_empty());
+        assert!(
+            seen.last().unwrap() >= &(DENSE_CAP * 2),
+            "sparse key reached"
+        );
+
+        // take_batch yields each node exactly once across all its buckets.
+        let mut scratch: Vec<usize> = Vec::new();
+        let mut drained: Vec<usize> = Vec::new();
+        let mut from = 0usize;
+        while let Some(key) = buckets.next_key(from) {
+            while buckets.take_batch(key, &mut scratch) {
+                drained.append(&mut scratch);
+            }
+            from = key + 1;
+        }
+        drained.sort_unstable();
+        let mut expected = nodes.clone();
+        expected.push(999);
+        expected.sort_unstable();
+        assert_eq!(
+            drained, expected,
+            "drain must yield every node exactly once"
+        );
+
+        // widen halves every index (shifting to `shift + 1`); narrow with the
+        // widened shift re-places every node by distance, restoring the
+        // original buckets. Entries migrate between the dense and sparse
+        // regions in both directions, and placement must not depend on where
+        // a node currently lives.
+        let mut buckets = Buckets {
+            dense: Vec::new(),
+            sparse: BTreeMap::new(),
+        };
+        for &node in &nodes {
+            buckets.push(bucket_of(node), node);
+        }
+        buckets.push((4_000_000u32 >> shift) as usize, 999);
+        buckets.widen();
+        buckets.narrow(shift + 1, distance);
+        for &node in &nodes {
+            // Drain the node's expected bucket and confirm it is there.
+            let index = bucket_of(node);
+            let mut found = false;
+            while buckets.take_batch(index, &mut scratch) {
+                found |= scratch.contains(&node);
+            }
+            assert!(
+                found,
+                "node {node} not in bucket {index} after widen+narrow"
+            );
+        }
+        // Node 999 was re-placed by its distance (bucket 250000), so its old
+        // deep sparse slot must now be empty.
+        assert!(!buckets.take_batch(DENSE_CAP * 2, &mut scratch));
     }
 
     #[test]

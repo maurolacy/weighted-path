@@ -499,7 +499,7 @@ The current implementation uses:
 - Pairing heap: O(E + V log V) amortized.
 - Radix heap: O(E + V log C) amortized, where C is the key range (for integer keys).
 - Dial's algorithm: O(V + E + C), where C is the maximum distance. Optimal when C is small compared to V log V.
-- Delta-stepping: O(V + E + C/Δ) bucket operations plus the relaxation work, where Δ is the bucket width. Sequential baseline; designed for parallel extension.
+- Delta-stepping: O(V + E + C/Δ) bucket operations plus the relaxation work, where Δ is the bucket width. Sequential baseline; designed for parallel extension. Bucket memory is bounded by a fixed cap plus the number of *occupied* buckets — never by the distance range, so huge edge weights cannot inflate it.
 
 **Performance characteristics:**
 
