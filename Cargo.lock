@@ -516,6 +516,7 @@ dependencies = [
  "criterion",
  "fastrand",
  "rayon",
+ "regex",
 ]
 
 [[package]]

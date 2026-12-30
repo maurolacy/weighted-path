@@ -387,7 +387,7 @@ cargo run --bin generate_graph 500 0.1 directed_graph.txt --directed
 ### Running Benchmarks
 
 ```bash
-# Run all benchmarks (long: expect ~1 h; the delta_showcase target adds
+# Run all benchmarks (long: expect ~1 h; the delta_bench target adds
 # ~3 min and holds ~2 GB during its run)
 cargo bench
 
@@ -413,10 +413,10 @@ cargo bench --bench dijkstra_bench -- reference --baseline v0.7.0
 
 # The randomized Delta-stepping showcase lives in its own bench target
 # (~2 GB in memory; skipped automatically under `cargo test --all-targets`)
-cargo bench --bench delta_showcase
+cargo bench --bench delta_bench
 
 # Pin the showcase's random seed for apples-to-apples before/after runs
-WEIGHTED_PATH_BENCH_SEED=12345 cargo bench --bench delta_showcase
+WEIGHTED_PATH_BENCH_SEED=12345 cargo bench --bench delta_bench
 ```
 
 Groups (rough per-group cost, on a recent laptop):
@@ -432,7 +432,7 @@ Groups (rough per-group cost, on a recent laptop):
 - `heap_comparison`, `fibonacci_heap_comparison`: full heap-vs-heap matrices on
   pre-built adjacency lists, including distance cross-checks between
   implementations.
-- `delta_showcase` (separate target, ~3 min + ~2 GB): a single large case — a
+- `delta_bench` (separate target, ~3 min + ~2 GB): a single large case — a
   freshly generated random-seed graph at **20k nodes** (weights 1..=100), all
   implementations on a pre-built adjacency list. Chosen (from a five-case
   experiment) as the scenario in which Delta-stepping wins. Each run exercises
@@ -458,7 +458,7 @@ The benchmarks test:
 - **Directed vs Undirected graphs** comparison: Same graph structure tested with `bidirectional=true` (undirected) and `bidirectional=false` (directed) for fair comparison.
 - **Directed graph performance** across different sizes (100, 500, 1000 nodes).
 - **Real-world graph performance** using actual test files.
-- **Randomised graphs** (`delta_showcase` bench target): a single large case —
+- **Randomised graphs** (`delta_bench` bench target): a single large case —
   a freshly generated random-seed graph at 20k nodes (weights 1..=100), the
   scenario in which Delta-stepping wins. Different
   instances on every run help surface worst cases; the seed is printed on each

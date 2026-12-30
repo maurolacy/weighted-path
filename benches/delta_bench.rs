@@ -8,8 +8,9 @@
 //! This lives in its own bench target because constructing the graph holds
 //! ~2 GB (text + adjacency) in memory; the target is skipped when cargo runs
 //! it outside benchmark mode (e.g. `cargo test --all-targets`), and runs
-//! fully under `cargo bench --bench delta_showcase` (also as part of a plain
-//! `cargo bench`).
+//! fully under `cargo bench --bench delta_bench` (also as part of a plain
+//! `cargo bench`). Listing (`cargo bench --bench delta_bench -- --list`)
+//! prints the benchmark IDs instantly, without any graph construction.
 //!
 //! By default every run generates a *fresh* instance (the seed is printed so
 //! an interesting result can be reproduced exactly with
@@ -18,7 +19,7 @@
 //! before/after comparisons across code changes:
 //!
 //! ```bash
-//! WEIGHTED_PATH_BENCH_SEED=12345 cargo bench --bench delta_showcase
+//! WEIGHTED_PATH_BENCH_SEED=12345 cargo bench --bench delta_bench
 //! ```
 
 use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
@@ -39,20 +40,80 @@ fn bench_mode() -> bool {
     std::env::args().any(|arg| arg == "--bench")
 }
 
-fn benchmark_randomized(c: &mut Criterion) {
-    if !bench_mode() {
-        eprintln!(
-            "delta_showcase: skipped outside `cargo bench` — constructing the \
-             showcase graph holds ~2 GB in memory (run with \
-             `cargo bench --bench delta_showcase`)"
-        );
-        return;
-    }
+/// Criterion list mode (`cargo bench ... -- --list`): it only wants the
+/// registered benchmark IDs printed, no measurements. Criterion's native
+/// listing still executes all the setup code around the registrations —
+/// here that means the ~2 GB graph construction — so the IDs are printed
+/// directly instead (see `list_benchmarks`) and the setup is skipped.
+fn list_mode() -> bool {
+    std::env::args().any(|arg| arg == "--list")
+}
 
+/// Prints benchmark IDs exactly as Criterion's `--list` mode does
+/// (`group/name/parameter: benchmark`), honouring the same positional
+/// `FILTER` argument (a regular expression matched against the full
+/// benchmark ID, or an exact string match under `--exact`) and the trailing
+/// group-separator blank line. Used instead of the real registrations so
+/// that listing needs none of the benchmark setup.
+fn list_benchmarks(group: &str, benchmarks: &[(&str, &str)]) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let filter = args.iter().find(|arg| !arg.starts_with('-'));
+    let exact = args.iter().any(|arg| arg == "--exact");
+    let mut any = false;
+    for (name, parameter) in benchmarks {
+        let full = format!("{group}/{name}/{parameter}");
+        let matched = match filter {
+            Some(pattern) if exact => *full == *pattern,
+            Some(pattern) => regex::Regex::new(pattern)
+                .unwrap_or_else(|err| {
+                    panic!("Unable to parse '{pattern}' as a regular expression: {err}")
+                })
+                .is_match(&full),
+            None => true,
+        };
+        if matched {
+            println!("{full}: benchmark");
+            any = true;
+        }
+    }
+    if any {
+        println!();
+    }
+}
+
+fn benchmark_randomized(c: &mut Criterion) {
     let num_nodes = 20000usize;
     let density = 0.1f64;
     let min_weight = 1u32;
     let max_weight = 100u32;
+    let parameter = format!("{num_nodes}_w{min_weight}-{max_weight}");
+
+    // List the benchmark IDs without running any setup (see `list_mode`).
+    if list_mode() {
+        list_benchmarks(
+            "randomized",
+            &[
+                ("binary_heap", &parameter),
+                ("fib_safe", &parameter),
+                ("fib_unsafe", &parameter),
+                ("pairing", &parameter),
+                ("radix", &parameter),
+                ("dial", &parameter),
+                ("delta", &parameter),
+                ("delta_par", &parameter),
+            ],
+        );
+        return;
+    }
+
+    if !bench_mode() {
+        eprintln!(
+            "delta_bench: skipped outside `cargo bench` — constructing the \
+             showcase graph holds ~2 GB in memory (run with \
+             `cargo bench --bench delta_bench`)"
+        );
+        return;
+    }
 
     // Random seed per run by default (fresh instance, printed for
     // reproduction); pin via WEIGHTED_PATH_BENCH_SEED for comparisons.
@@ -68,7 +129,7 @@ fn benchmark_randomized(c: &mut Criterion) {
             let s = fastrand::u64(..);
             eprintln!(
                 "randomized: random seed {s} (reproduce with: WEIGHTED_PATH_BENCH_SEED={s} \
-                 cargo bench --bench delta_showcase, or generate_graph {num_nodes} {density} \
+                 cargo bench --bench delta_bench, or generate_graph {num_nodes} {density} \
                  --min-weight {min_weight} --max-weight {max_weight} --seed {s})"
             );
             s
@@ -87,7 +148,7 @@ fn benchmark_randomized(c: &mut Criterion) {
     let parsed = parse_graph(&graph_refs, true).expect("Failed to parse generated graph");
     let adj_list = parsed.graph;
     let n = adj_list.len();
-    let id = |name: &str| BenchmarkId::new(name, format!("{num_nodes}_w{min_weight}-{max_weight}"));
+    let id = |name: &str| BenchmarkId::new(name, parameter.clone());
 
     let mut group = c.benchmark_group("randomized");
     group.sample_size(20);

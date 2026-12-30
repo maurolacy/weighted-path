@@ -26,13 +26,14 @@ rayon = "1.10"
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
+regex = "1"
 
 [[bench]]
 name = "dijkstra_bench"
 harness = false
 
 [[bench]]
-name = "delta_showcase"
+name = "delta_bench"
 harness = false
 
 [[example]]

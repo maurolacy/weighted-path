@@ -422,6 +422,6 @@ criterion_group!(
 criterion_group!(end_to_end, benchmark_end_to_end);
 
 // The randomized showcase (single ~2 GB large case) lives in its own bench
-// target, `delta_showcase`, so it only runs under `cargo bench` and never
+// target, `delta_bench`, so it only runs under `cargo bench` and never
 // during `cargo test --all-targets`.
 criterion_main!(benches, reference, heap_compare, end_to_end);

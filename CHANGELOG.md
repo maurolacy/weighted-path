@@ -7,6 +7,19 @@ and the project follows Semantic Versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- The randomized showcase bench target was renamed from `delta_showcase` to
+  `delta_bench` (run it with `cargo bench --bench delta_bench`). Its
+  criterion group and results directory remain `randomized`.
+
+### Fixed
+
+- `cargo bench --bench delta_bench -- --list` now prints the benchmark IDs
+  instantly, without generating the ~2 GB showcase graph: Criterion's native
+  list mode executes all the setup code around the registrations, which here
+  meant the full graph construction even for a plain listing.
+
 ## [0.7.1] - 2026-12-30
 
 ### Fixed
