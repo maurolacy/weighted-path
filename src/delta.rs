@@ -779,6 +779,46 @@ mod tests {
     use super::*;
     use crate::dijkstra::dijkstra_binary;
 
+    /// Validate path endpoints, absence of cycles, edge existence, and total
+    /// edge cost. Uses the minimum weight among parallel edges because the
+    /// adjacency-list API permits duplicate `(neighbour, weight)` entries.
+    fn assert_valid_shortest_path(
+        graph: &[Vec<(usize, u32)>],
+        start: usize,
+        end: usize,
+        path: &[usize],
+        expected_distance: Option<u32>,
+    ) {
+        let Some(expected_distance) = expected_distance else {
+            assert!(path.is_empty(), "unreachable target returned path {path:?}");
+            return;
+        };
+
+        assert_eq!(path.first(), Some(&start), "path does not start at source");
+        assert_eq!(path.last(), Some(&end), "path does not end at target");
+        assert!(
+            path.len() <= graph.len(),
+            "path has repeated nodes (predecessor cycle?): {path:?}"
+        );
+
+        let mut cost = 0u64;
+        for pair in path.windows(2) {
+            let (u, v) = (pair[0], pair[1]);
+            let weight = graph[u]
+                .iter()
+                .filter(|&&(to, _)| to == v)
+                .map(|&(_, weight)| weight)
+                .min()
+                .unwrap_or_else(|| panic!("path edge {u} -> {v} is not in the graph: {path:?}"));
+            cost += u64::from(weight);
+        }
+        assert_eq!(
+            cost,
+            u64::from(expected_distance),
+            "returned path cost does not match reported distance: {path:?}"
+        );
+    }
+
     #[test]
     fn test_simple_path() {
         let graph = vec![vec![(1, 2)], vec![(2, 3)], vec![]];
@@ -981,7 +1021,7 @@ mod tests {
             vec![],
         ];
 
-        let (expected_path, expected_distance) = dijkstra_binary(0, 4, &graph);
+        let (_expected_path, expected_distance) = dijkstra_binary(0, 4, &graph);
 
         for delta in [1u32, 2, 3, 5, 7, 10, 50, 1000] {
             let (path, distance) = dijkstra_delta_parallel_with_delta(0, 4, &graph, delta);
@@ -990,7 +1030,7 @@ mod tests {
                 "Distance mismatch for delta={}",
                 delta
             );
-            assert_eq!(path, expected_path, "Path mismatch for delta={}", delta);
+            assert_valid_shortest_path(&graph, 0, 4, &path, distance);
         }
     }
 
@@ -1019,6 +1059,74 @@ mod tests {
 
             assert_eq!(dist_bin, dist_seq, "binary vs sequential, end={}", end);
             assert_eq!(dist_bin, dist_par, "binary vs parallel, end={}", end);
+        }
+    }
+
+    #[test]
+    fn test_parallel_forced_multi_threaded_paths() {
+        // Dedicated pool guarantees multi-threaded execution even on 1-core CI.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut rng = fastrand::Rng::with_seed(11);
+        let num_nodes = 3_000;
+        let fanout = 1_800; // > PARALLEL_THRESHOLD (1024)
+
+        let mut graph = vec![Vec::new(); num_nodes];
+        // Weight-1 edges from 0: at width 1 they form a >1024-node bucket 1
+        // (parallel heavy pass). At width >= 2 they re-enter bucket 0 together
+        // (parallel light pass in round 2).
+        for node in 1..=fanout {
+            graph[0].push((node, 1));
+        }
+        graph[0].push((num_nodes - 1, 500));
+        for (u, edges) in graph.iter_mut().enumerate().take(fanout + 1).skip(1) {
+            for _ in 0..8 {
+                let v = rng.usize(1..num_nodes);
+                if v != u {
+                    edges.push((v, rng.u32(1..=24)));
+                }
+            }
+        }
+
+        for &end in &[fanout / 2, num_nodes - 1] {
+            let (_, expected) = dijkstra_binary(0, end, &graph);
+            for delta in [1u32, 2, 4, 16] {
+                let (seq_path, seq_dist) =
+                    pool.install(|| dijkstra_delta_with_delta(0, end, &graph, delta));
+                let (par_path, par_dist) =
+                    pool.install(|| dijkstra_delta_parallel_with_delta(0, end, &graph, delta));
+                assert_eq!(seq_dist, expected, "sequential delta={delta}, end={end}");
+                assert_eq!(par_dist, expected, "parallel delta={delta}, end={end}");
+                assert_valid_shortest_path(&graph, 0, end, &seq_path, seq_dist);
+                assert_valid_shortest_path(&graph, 0, end, &par_path, par_dist);
+            }
+
+            let (seq_path, seq_dist) = pool.install(|| dijkstra_delta(0, end, &graph));
+            assert_eq!(seq_dist, expected);
+            assert_valid_shortest_path(&graph, 0, end, &seq_path, seq_dist);
+
+            // Concurrent runs may choose different optimal tie paths; every
+            // returned path must be structurally and numerically valid.
+            for _ in 0..4 {
+                let (par_path, par_dist) = pool.install(|| dijkstra_delta_parallel(0, end, &graph));
+                assert_eq!(par_dist, expected);
+                assert_valid_shortest_path(&graph, 0, end, &par_path, par_dist);
+            }
+        }
+    }
+
+    #[test]
+    fn test_zero_weight_edges_relax_when_light_pass_runs() {
+        let graph = vec![vec![(1, 5), (2, 1)], vec![], vec![(1, 0)]];
+        for delta in [2, 4] {
+            let (ps, ds) = dijkstra_delta_with_delta(0, 1, &graph, delta);
+            let (pp, dp) = dijkstra_delta_parallel_with_delta(0, 1, &graph, delta);
+            assert_eq!(ds, Some(1));
+            assert_eq!(dp, Some(1));
+            assert_valid_shortest_path(&graph, 0, 1, &ps, ds);
+            assert_valid_shortest_path(&graph, 0, 1, &pp, dp);
         }
     }
 
@@ -1116,5 +1224,89 @@ mod tests {
             "binary vs adaptive parallel (huge range)"
         );
         assert_eq!(dist_fixed, dist_ad, "fixed vs adaptive (huge range)");
+    }
+
+    #[test]
+    fn test_adaptive_grow_shrink_matches_binary() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for seed in 0..12u64 {
+            let mut rng = fastrand::Rng::with_seed(seed + 77);
+            let num_nodes = 400;
+            let mut graph = vec![Vec::new(); num_nodes];
+            // Sparse long jumps encourage width growth; the later dense cluster
+            // encourages in-bucket cascades and width shrinkage.
+            let mut chain: Vec<usize> = (0..20).map(|i| 1 + i * 3).collect();
+            chain.push(100);
+            for i in 0..20 {
+                let gap = rng.u32(400..=1_200);
+                graph[chain[i]].push((chain[i + 1], gap));
+                let other = if i + 2 < chain.len() {
+                    chain[i + 2]
+                } else {
+                    150
+                };
+                graph[chain[i]].push((other, gap + rng.u32(0..=1_000)));
+            }
+            for (u, edges) in graph.iter_mut().enumerate().skip(100) {
+                for _ in 0..40 {
+                    let v = rng.usize(100..num_nodes);
+                    if u != v {
+                        edges.push((v, rng.u32(1..=100)));
+                    }
+                }
+            }
+            for edges in graph.iter_mut().take(20) {
+                edges.push((rng.usize(100..num_nodes), rng.u32(100..=3_000)));
+            }
+
+            for &end in &[50, 150, num_nodes - 1] {
+                let (_, expected) = dijkstra_binary(0, end, &graph);
+                let (seq_path, seq_dist) = pool.install(|| dijkstra_delta(0, end, &graph));
+                let (par_path, par_dist) = pool.install(|| dijkstra_delta_parallel(0, end, &graph));
+                assert_eq!(seq_dist, expected, "adaptive sequential seed={seed}");
+                assert_eq!(par_dist, expected, "adaptive parallel seed={seed}");
+                assert_valid_shortest_path(&graph, 0, end, &seq_path, seq_dist);
+                assert_valid_shortest_path(&graph, 0, end, &par_path, par_dist);
+            }
+        }
+    }
+
+    /// Ready to enable once non-negative weights are supported. If zero
+    /// weights are rejected instead, replace with a rejection test.
+    #[test]
+    #[ignore = "AUDIT.md: zero-weight edges are skipped at width 1 (unignore once fixed)"]
+    fn test_zero_weight_at_delta_one_regression() {
+        let graph = vec![vec![(1, 5), (2, 1)], vec![], vec![(1, 0)]];
+        assert_eq!(dijkstra_delta_with_delta(0, 1, &graph, 1).1, Some(1));
+        assert_eq!(
+            dijkstra_delta_parallel_with_delta(0, 1, &graph, 1).1,
+            Some(1)
+        );
+        assert_eq!(dijkstra_delta(0, 1, &graph).1, Some(1));
+        assert_eq!(dijkstra_delta_parallel(0, 1, &graph).1, Some(1));
+
+        let lines = vec!["3", "A", "B", "C", "A|B|5", "A|C|1", "C|B|0"];
+        assert_eq!(
+            find_shortest_path_delta(lines.clone()),
+            Ok(("A-C-B".to_string(), Some(1)))
+        );
+        assert_eq!(
+            find_shortest_path_delta_parallel(lines),
+            Ok(("A-C-B".to_string(), Some(1)))
+        );
+    }
+
+    #[test]
+    fn test_bucket_shift_rounding_and_clamp() {
+        assert_eq!(bucket_shift(1), 0);
+        assert_eq!(bucket_shift(2), 1);
+        assert_eq!(bucket_shift(3), 2);
+        assert_eq!(bucket_shift(4), 2);
+        assert_eq!(bucket_shift(5), 3);
+        assert_eq!(bucket_shift(1 << 31), 31);
+        assert_eq!(bucket_shift(u32::MAX), 31);
     }
 }
