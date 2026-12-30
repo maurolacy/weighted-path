@@ -25,6 +25,10 @@ and the project follows Semantic Versioning.
   by the distance range. Verified against the binary heap on huge-weight
   chains, and a near-u32-weight edge with an unreachable target now
   completes at sub-MB peak RSS instead of tens of GB of allocations.
+- Both Delta-stepping drivers now assert that node ids fit in 32 bits
+  (`num_nodes <= u32::MAX`): the parallel variant packs the predecessor into
+  the low 32 bits of the packed `(distance, predecessor)` word, so larger
+  graphs previously risked silently corrupting distances in release builds.
 
 ### Changed
 
@@ -37,6 +41,9 @@ and the project follows Semantic Versioning.
   meant the full graph construction even for a plain listing. The listing
   honours the same positional filter (a regular expression, or an exact
   match under `--exact`) and output format as Criterion itself.
+- The fixed-width Delta-stepping docs now state that `delta` is capped at
+  2^31 (larger values behave as 2^31, the widest width whose bucket indices
+  stay in `u32` range).
 
 ## [0.7.1] - 2026-12-30
 

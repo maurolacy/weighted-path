@@ -68,9 +68,11 @@ pub fn dijkstra_delta(
 /// Unlike [`dijkstra_delta`], the width does **not** adapt during the run:
 /// any `delta >= 1` yields correct results, and the value only affects how
 /// edges are split into light (weight < Δ) and heavy (weight >= Δ) classes —
-/// where Δ is `delta` rounded up to the next power of two — and therefore the
-/// performance profile. Larger widths suit graphs with a huge distance range;
-/// on small-diameter graphs they cause redundant in-bucket work.
+/// where Δ is `delta` rounded up to the next power of two, capped at 2^31
+/// (larger values behave as 2^31, the widest width whose bucket indices stay
+/// in `u32` range) — and therefore the performance profile. Larger widths
+/// suit graphs with a huge distance range; on small-diameter graphs they
+/// cause redundant in-bucket work.
 ///
 /// # Panics
 ///
@@ -114,6 +116,14 @@ fn delta_core(
     fixed_shift: Option<u32>,
 ) -> (Vec<usize>, Option<u32>) {
     let num_nodes = graph.len();
+    // The parallel variant packs the predecessor into the low 32 bits of the
+    // distance word, so node ids must fit in 32 bits; keep the contract
+    // uniform across both drivers and fail loudly instead of corrupting
+    // distances in release builds.
+    assert!(
+        num_nodes <= u32::MAX as usize,
+        "delta-stepping requires node ids to fit in 32 bits, but the graph has {num_nodes} nodes"
+    );
     let mut distances = vec![u32::MAX; num_nodes];
     let mut previous: Vec<Option<usize>> = vec![None; num_nodes];
 
@@ -600,6 +610,15 @@ fn delta_parallel_core(
     fixed_shift: Option<u32>,
 ) -> (Vec<usize>, Option<u32>) {
     let num_nodes = graph.len();
+
+    // The parallel variant packs the predecessor into the low 32 bits of the
+    // distance word, so node ids must fit in 32 bits; keep the contract
+    // uniform across both drivers and fail loudly instead of silently
+    // corrupting distances in release builds.
+    assert!(
+        num_nodes <= u32::MAX as usize,
+        "delta-stepping requires node ids to fit in 32 bits, but the graph has {num_nodes} nodes"
+    );
 
     // Packed (distance, predecessor) per node: distance in the high 32 bits,
     // predecessor in the low 32 bits. A single atomic word keeps the pair
