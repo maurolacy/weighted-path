@@ -434,8 +434,9 @@ Groups (rough per-group cost, on a recent laptop):
   implementations.
 - `delta_showcase` (separate target, ~3 min + ~2 GB): a single large case — a
   freshly generated random-seed graph at **20k nodes** (weights 1..=100), all
-  implementations on a pre-built adjacency list. Chosen as the scenario in
-  which parallel Delta-stepping wins. Each run exercises a *different*
+  implementations on a pre-built adjacency list. Chosen (from a five-case
+  experiment) as the scenario in which Delta-stepping wins. Each run exercises
+  a *different*
   instance by default, which helps surface worst cases; the seed is printed on
   every run, and `WEIGHTED_PATH_BENCH_SEED=<S>` pins it for reproducible
   comparisons. An interesting result can be reproduced exactly with
@@ -459,7 +460,7 @@ The benchmarks test:
 - **Real-world graph performance** using actual test files.
 - **Randomised graphs** (`delta_showcase` bench target): a single large case —
   a freshly generated random-seed graph at 20k nodes (weights 1..=100), the
-  scenario in which the parallel Delta-stepping variant wins. Different
+  scenario in which Delta-stepping wins. Different
   instances on every run help surface worst cases; the seed is printed on each
   run (and can be pinned via `WEIGHTED_PATH_BENCH_SEED`) so an interesting
   result can be reproduced exactly with `generate_graph --seed`. Every
@@ -507,11 +508,14 @@ The current implementation uses:
 - The unsafe Fibonacci variant is fastest but requires careful memory management.
 - Radix heap is particularly effective when edge weights are bounded integers (as in this implementation, where weights are `u32` in range 1..=100).
 - Dial's algorithm excels with small integer edge weights and dense graphs. Its bucket-based approach avoids priority queue overhead, making it competitive with or faster than advanced heap structures for this use case.
-- Sequential Delta-stepping with the adaptive width sits in the same performance class as Dial's algorithm and the binary heap on small graphs: on the reference cases it lands within ~20 % of the binary heap (ahead of it on the denser case, behind it on the sparser one) and close to Dial. The width stays at Δ = 1 on these small-diameter graphs, which measurements show is optimal there; at Δ = 1 the in-bucket light pass is skipped entirely (no edge can weigh less than 1), removing a full edge scan. Larger fixed widths cause redundant in-bucket cascades that grow super-linearly with scale (the original average-edge-weight default was measured at 20–40× *slower* than the binary heap on 10k–20k-node graphs — the adaptive selector exists to make that failure mode impossible by default).
-- Parallel Delta-stepping matches the sequential variant at small scales (small batches fall back to sequential relaxation, plus some fixed machinery overhead) and pulls ahead with scale: on generated graphs of 10k–20k nodes it is ~2× faster than the binary heap and on par with Dial's algorithm — sometimes ahead, depending on the instance — making it one of the fastest implementations measured at those scales. On sparse graphs (m ≈ 2–3n) it currently loses to the sequential variant across thread counts.
+- Sequential Delta-stepping with the adaptive width sits in the leading performance pack on small graphs: on the reference cases it is on par with the binary heap on the sparse graph and ~2.4× faster on the dense one — the fastest implementation measured there. On the 20k-node showcase instance it is ~10× faster than the binary heap and ~6× faster than Dial's algorithm (single pinned-seed instance; early termination benefits depend on how far the target is from the source). The width stays at Δ = 1 on these small-diameter graphs, which measurements show is optimal there; at Δ = 1 the in-bucket light pass is skipped entirely (no edge can weigh less than 1), removing a full edge scan. Larger fixed widths cause redundant in-bucket cascades that grow super-linearly with scale (the original average-edge-weight default was measured at 20–40× *slower* than the binary heap on 10k–20k-node graphs — the adaptive selector exists to make that failure mode impossible by default).
+- Parallel Delta-stepping is slower than the sequential variant at small scales (fixed machinery overhead, batches below the parallel threshold) but still ahead of the binary heap on the dense reference case (~1.7×). On the 20k-node showcase instance it is ~3× faster than the binary heap and ~2× faster than Dial's algorithm — but note that the early-exit optimisation shrinks the phase count so much that the *sequential* variant is currently the fastest implementation measured at that scale (the per-phase parallel machinery no longer pays off there). On sparse graphs (m ≈ 2–3n) the parallel variant also loses to the sequential one across thread counts.
 - The `delta_sweep` example reproduces these comparisons and sweeps the bucket width: `cargo run --release --example delta_sweep -- <graph.txt> [...]`.
 
-For very large graphs (10,000+ nodes), the advanced heap implementations are recommended for best performance.
+For very large graphs, measure rather than assume: the bucket-based
+implementations (Dial, Delta-stepping) and the unsafe Fibonacci heap are the
+strongest performers in our benchmarks, and the winner is workload-dependent
+(distance range, target distance, density).
 
 **Summary of benchmark results (indicative):**
 
@@ -523,12 +527,16 @@ where it dominates: ~1.4 ms parse+solve vs ~23 µs solve-only on the sparse case
 
 | **Graph type**        | **Nodes** | **Density** | **Binary heap (baseline)** | **Fib heap (`fib`)** | **Unsafe Fib heap (`fib-unsafe`)** | **Pairing heap (`pairing`)** | **Radix heap (`radix`)** | **Dial's algorithm (`dial`)** | **Delta-stepping (`delta`)** | **Parallel Delta (`delta-par`)** |
 |-----------------------|-----------|-------------|----------------------------|----------------------|------------------------------------|------------------------------|--------------------------|-------------------------------|------------------------------|----------------------------------|
-| Sparse graph          | 500       | 0.1         | 1× (median ~23 µs)         | ~10.6× slower        | ~3.0× slower                       | ~5.6× slower                 | ~2.2× slower             | ≈ tied                        | ~1.2× slower                 | ~2.1× slower                     |
-| Dense graph           | 1000      | 0.3         | 1× (median ~143 µs)        | ~3.0× slower         | ~1.2× faster                       | ~2.8× slower                 | ~1.1× faster             | ~1.8× faster                  | ~1.1× faster                 | ~1.6× slower                     |
+| Sparse graph          | 500       | 0.1         | 1× (median ~23 µs)         | ~10.6× slower        | ~3.0× slower                       | ~5.6× slower                 | ~2.2× slower             | ≈ tied                        | ≈ tied                       | ~1.4× slower                     |
+| Dense graph           | 1000      | 0.3         | 1× (median ~143 µs)        | ~3.0× slower         | ~1.2× faster                       | ~2.8× slower                 | ~1.1× faster             | ~1.8× faster                  | ~2.4× faster                 | ~1.7× faster                     |
 
-At these small scales the heap implementations are all in the same ballpark and
-no single implementation dominates; the parallel Delta variant pays its fixed
-machinery overhead without crossing the parallel-batch threshold. The picture
+At these small scales binary, Dial and the Delta variants form the leading pack;
+the Fibonacci and pairing heaps pay for their complexity on such small inputs.
+Note that the Delta columns benefit from early termination (the run stops as
+soon as the target's distance is provably final); the binary heap early-exits
+on target extraction as well, so the comparison stays apples-to-apples. The
+parallel variant still pays its fixed machinery overhead at these scales
+without crossing the parallel-batch threshold. The picture
 changes with scale — see below.
 
 The Delta-stepping columns were measured with the adaptive bucket width in a
