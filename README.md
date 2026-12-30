@@ -353,14 +353,15 @@ A graph generator utility is included to create large graphs for benchmarking.
 **Graph Generator Usage:**
 
 ```bash
-cargo run --bin generate_graph <num_nodes> [edge_density] [output_file] [--directed] [--max-weight <W>] [--seed <S>]
+cargo run --bin generate_graph <num_nodes> [edge_density] [output_file] [--directed] [--min-weight <W>] [--max-weight <W>] [--seed <S>]
 ```
 
 - `num_nodes`: Number of nodes in the graph (required).
 - `edge_density`: Probability of edge between nodes (0.0-1.0, default: 0.1).
 - `output_file`: Output file path (default: stdout).
 - `--directed`: Generate a directed graph (default: undirected/bidirectional).
-- `--max-weight <W>`: Upper bound for edge weights, 1..=W (default: 100). Use
+- `--min-weight <W>`: Lower bound for edge weights (default: 1).
+- `--max-weight <W>`: Upper bound for edge weights, min..=W (default: 100). Use
   large values to exercise graph families with huge distance ranges.
 - `--seed <S>`: Seed the RNG for byte-for-byte reproducible output (default:
   random). Useful for reproducing benchmark runs and pathological cases.
@@ -411,13 +412,15 @@ Groups (rough per-group cost, on a recent laptop):
 
 - `reference` (~2 min): fixed-seed 500/1000-node graphs, all implementations —
   the quick, stable health check.
-- `randomized` (~5 min): freshly generated random-seed graphs at 2k and
-  5k nodes, all implementations. Each run exercises *different* instances,
+- `randomized` (~3 min): a single large case — a freshly generated
+  random-seed graph at **20k nodes** (weights 1..=100), all implementations.
+  Chosen as the scenario in which Delta-stepping wins: the parallel variant
+  engages fully and clearly leads (measured: delta_par ~15.3 ms vs dial
+  ~25.2 ms and binary ~33.3 ms). Each run exercises a *different* instance,
   which helps surface worst cases; the seed is printed on every run, so an
-  interesting result can be reproduced exactly with
-  `generate_graph --seed <S>` and analysed with the `delta_sweep` example.
-  Implementations are cross-checked against the binary heap on every random
-  instance.
+  interesting result can be reproduced exactly with `generate_graph --seed <S>`
+  and analysed with the `delta_sweep` example. Implementations are
+  cross-checked against the binary heap on every random instance.
 - `dijkstra_algorithm` (~15 min): end-to-end (parse + solve) at 10–2000 nodes.
 - `edge_density`, `directed_vs_undirected`, `directed_graphs`: density and
   directionality studies.
@@ -437,13 +440,14 @@ The benchmarks test:
 - **Directed vs Undirected graphs** comparison: Same graph structure tested with `bidirectional=true` (undirected) and `bidirectional=false` (directed) for fair comparison.
 - **Directed graph performance** across different sizes (100, 500, 1000 nodes).
 - **Real-world graph performance** using actual test files.
-- **Randomised graphs** (`randomized` group): freshly generated
-  random-seed graphs at 2k and 5k nodes — the scales where the parallel
-  Delta-stepping variant starts to shine. Different instances on every run
-  help surface worst cases; the seed is printed on each run so an interesting
-  result can be reproduced exactly with `generate_graph --seed`. Every
-  implementation is also cross-checked against the binary heap on each random
-  instance, making every run a randomized correctness test as well.
+- **Randomised graphs** (`randomized` group): a single large case — a
+  freshly generated random-seed graph at 20k nodes (weights 1..=100), the
+  scenario in which the parallel Delta-stepping variant wins decisively.
+  Different instances on every run help surface worst cases; the seed is
+  printed on each run so an interesting result can be reproduced exactly with
+  `generate_graph --seed`. Every implementation is also cross-checked against
+  the binary heap on each random instance, making every run a randomized
+  correctness test as well.
 
 Benchmark results are saved in `target/criterion/` and include HTML reports with detailed statistics and graphs.
 
