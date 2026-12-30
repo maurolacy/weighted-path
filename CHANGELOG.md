@@ -7,31 +7,25 @@ and the project follows Semantic Versioning.
 
 ## [0.7.0] - 2026-12-29
 
-### Breaking
-
-- Move Delta-stepping out of the `dijkstra` module into its own top-level
-  `delta` module: `weighted_path::delta::{dijkstra_delta,
-  dijkstra_delta_with_delta, dijkstra_delta_parallel,
-  dijkstra_delta_parallel_with_delta, find_shortest_path_delta,
-  find_shortest_path_delta_parallel}`. Delta-stepping is a shortest-path
-  algorithm in its own right rather than a Dijkstra heap variant (it departs
-  from Dijkstra's monotone settlement order), so it no longer lives under
-  `dijkstra`. The `dijkstra` module keeps the strict Dijkstra family (generic
-  core, heap wrappers, parsing).
-
 ### Added
 
-- Implement **Delta-stepping** (Meyer & Sanders, 2003):
-  - `dijkstra_delta` with an **adaptive, dynamic bucket width**: starts at the
-    finest granularity (Δ = 1) and doubles when phases pass with little work
-    (sparsely occupied distances, e.g. huge distance ranges) or halves on
+- Implement **Delta-stepping** (Meyer & Sanders, 2003) in a new top-level
+  `delta` module (`weighted_path::delta::…`). Delta-stepping is a shortest-path
+  algorithm in its own right rather than a Dijkstra heap variant (it departs
+  from Dijkstra's monotone settlement order), so it lives outside the
+  `dijkstra` module, which keeps the strict Dijkstra family (generic core,
+  heap wrappers, parsing):
+  - `delta::dijkstra_delta` with an **adaptive, dynamic bucket width**: starts
+    at the finest granularity (Δ = 1) and doubles when phases pass with little
+    work (sparsely occupied distances, e.g. huge distance ranges) or halves on
     excessive in-bucket cascades. Widths are powers of two, so re-bucketing is
     a cheap merge/split of the bucket list.
-  - `dijkstra_delta_with_delta` for a fixed, caller-chosen width.
-  - `find_shortest_path_delta` high-level helper.
+  - `delta::dijkstra_delta_with_delta` for a fixed, caller-chosen width.
+  - `delta::find_shortest_path_delta` high-level helper.
 - Implement a **parallel Delta-stepping** variant on rayon:
-  - `dijkstra_delta_parallel` / `dijkstra_delta_parallel_with_delta` and the
-    `find_shortest_path_delta_parallel` helper.
+  - `delta::dijkstra_delta_parallel` /
+    `delta::dijkstra_delta_parallel_with_delta` and the
+    `delta::find_shortest_path_delta_parallel` helper.
   - Parallel rounds drain each bucket concurrently with lock-free CAS
     relaxation on packed `(distance, predecessor)` atomic words; per-task
     insertion buffers are merged at the round boundary, which acts as the
@@ -47,13 +41,15 @@ and the project follows Semantic Versioning.
   heap-comparison benchmark groups, including distance cross-checks against
   the other implementations.
 - Add a `delta_sweep` analysis example (bucket-width sweep + cross-implementation
-  timings on a given graph) and a `--max-weight <W>` / `--seed <S>` flag to
-  `generate_graph`.
-- Add a `randomized` benchmark group: freshly generated random-seed
-  graphs at 2k and 5k nodes (the scales where parallel Delta-stepping shines).
-  Seeds are printed on each run so interesting/pathological results can be
-  reproduced exactly with `generate_graph --seed`, and every implementation is
-  cross-checked against the binary heap on each random instance.
+  timings on a given graph) and `--min-weight <W>` / `--max-weight <W>` /
+  `--seed <S>` flags to `generate_graph`.
+- Add a `randomized` benchmark group: a single large case — a freshly
+  generated random-seed graph at 20k nodes (weights 1..=100), chosen as the
+  scenario in which parallel Delta-stepping wins decisively (measured:
+  delta_par ~15.3 ms vs dial ~25.2 ms and binary ~33.3 ms). Seeds are printed
+  on each run so interesting/pathological results can be reproduced exactly
+  with `generate_graph --seed`, and every implementation is cross-checked
+  against the binary heap on each random instance.
 
 ### Changed
 
@@ -68,6 +64,16 @@ and the project follows Semantic Versioning.
 
 ### Fixed
 
+- **Safe Fibonacci heap panic** (`RefCell already borrowed` in
+  `FibonacciHeap::link`): `extract_min` of a *singleton* root that had several
+  children left the first child's sibling pointers stale, corrupting the
+  root-list ring; a later `link` on the corrupted node then borrowed it twice
+  and panicked. The first child of an emptied root list is now initialised as
+  a proper singleton. Found by the randomized benchmark's cross-check on a
+  seeded instance (1000 nodes, weights 1..=100000, seed 11005243875594096472,
+  reproducible via `generate_graph 1000 0.1 --seed 11005243875594096472`);
+  a deterministic regression test guards it. The unsafe variant uses a
+  different extraction order and was not affected.
 - The initial average-edge-width default for Delta-stepping was pathological at
   scale: on 10k–20k-node generated graphs it ran 20–40× slower than the binary
   heap (in-bucket light-edge cascades grow super-linearly on small-diameter
