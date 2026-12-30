@@ -7,6 +7,8 @@ and the project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-30
+
 ### Added
 
 - **Performance scaling plots in the README** (`assets/*.svg`, rendered by
