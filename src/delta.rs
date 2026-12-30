@@ -192,6 +192,17 @@ fn delta_core(
             }
         }
 
+        // Early termination before the heavy pass: the bucket has fully
+        // drained, so every node with a tentative distance below
+        // `(phase + 1) * delta_eff` has already been expanded with its
+        // current distance, and every remaining relaxation (the settled
+        // nodes' heavy edges) produces a candidate distance of at least
+        // `(phase + 1) * delta_eff`. If `end`'s distance is below that
+        // threshold, it is final and the heavy pass can be skipped.
+        if u64::from(distances[end]) < (((phase as u64) + 1) << shift) {
+            break 'phases;
+        }
+
         // The bucket is empty: relax the heavy edges (weight >= delta_eff) of
         // the settled nodes. Heavy relaxations always land in later buckets,
         // so they cannot interfere with the current phase. The pass runs as a
@@ -229,16 +240,6 @@ fn delta_core(
 
         phase += 1;
         epoch += 1;
-
-        // Early termination: bucket `phase - 1` (and all earlier buckets) has
-        // been fully processed, so every node whose tentative distance is
-        // below `phase * delta_eff` is settled. If `end`'s distance falls
-        // below that threshold, it is final: any remaining candidate path
-        // would have to pass through a node with tentative distance >=
-        // phase * delta_eff, and can only be longer.
-        if u64::from(distances[end]) < (phase as u64) << shift {
-            break 'phases;
-        }
 
         // Adapt the bucket width (adaptive mode only). Re-bucketing is a
         // cheap merge (grow) or split (shrink) of the bucket list, and bumps
@@ -532,7 +533,6 @@ fn delta_parallel_core(
         // nodes re-enter the current bucket (or spill into the next one),
         // and the fold/reduce boundary acts as the barrier between rounds.
         let mut cascades: usize = 0;
-        let mut phase_settled: usize = 0;
         let relax_light = width > 1;
         loop {
             if buckets[phase].is_empty() {
@@ -543,44 +543,44 @@ fn delta_parallel_core(
             batch_buffer.clear();
             std::mem::swap(&mut batch_buffer, &mut buckets[phase]);
 
-            let (insertions, settled): (Insertions, Vec<usize>) =
-                if batch_buffer.len() >= PARALLEL_THRESHOLD {
-                    batch_buffer
-                        .par_iter()
-                        .fold(
-                            || (Vec::new(), Vec::new()),
-                            |mut acc, &node| {
-                                if relax_light {
-                                    relax_light_node(&state, graph, node, width, shift, &mut acc.0);
-                                }
-                                acc.1.push(node);
-                                acc
-                            },
-                        )
-                        .reduce(
-                            || (Vec::new(), Vec::new()),
-                            |mut a, b| {
-                                a.0.extend(b.0);
-                                a.1.extend(b.1);
-                                a
-                            },
-                        )
-                } else {
-                    // Small batches: the parallel scheduling overhead would
-                    // outweigh the work, so relax sequentially.
-                    let mut acc = (Vec::new(), Vec::new());
-                    for &node in &batch_buffer {
-                        if relax_light {
+            let (insertions, settled): (Insertions, Vec<usize>) = if !relax_light {
+                // Width 1: no edge can be light (weight-0 edges are relaxed
+                // by the heavy pass instead), so a Rayon round here would
+                // perform no relaxation and only shuffle nodes between
+                // buffers. Hand the batch over as the settled set directly.
+                (Insertions::new(), std::mem::take(&mut batch_buffer))
+            } else if batch_buffer.len() >= PARALLEL_THRESHOLD {
+                batch_buffer
+                    .par_iter()
+                    .fold(
+                        || (Vec::new(), Vec::new()),
+                        |mut acc, &node| {
                             relax_light_node(&state, graph, node, width, shift, &mut acc.0);
-                        }
-                        acc.1.push(node);
-                    }
-                    acc
-                };
+                            acc.1.push(node);
+                            acc
+                        },
+                    )
+                    .reduce(
+                        || (Vec::new(), Vec::new()),
+                        |mut a, b| {
+                            a.0.extend(b.0);
+                            a.1.extend(b.1);
+                            a
+                        },
+                    )
+            } else {
+                // Small batches: the parallel scheduling overhead would
+                // outweigh the work, so relax sequentially.
+                let mut acc = (Vec::new(), Vec::new());
+                for &node in &batch_buffer {
+                    relax_light_node(&state, graph, node, width, shift, &mut acc.0);
+                    acc.1.push(node);
+                }
+                acc
+            };
 
             // Record each node once per phase, so the heavy pass does not redo
             // work for stale duplicate drains.
-            phase_settled += settled.len();
             for node in settled {
                 if settled_epoch[node] != epoch {
                     settled_epoch[node] = epoch;
@@ -598,6 +598,26 @@ fn delta_parallel_core(
                     push_to_bucket(&mut buckets, bucket_index, node);
                 }
             }
+        }
+
+        // The deduped number of nodes settled in this phase, captured before
+        // the heavy pass consumes the set (matching what the sequential
+        // driver reports to the width tracker).
+        let settled_count = settled_all.len();
+        let mut requeued_total: usize = 0;
+
+        // Early termination before the heavy pass: the bucket has fully
+        // drained (the round barrier merged all re-entries), so every node
+        // with a tentative distance below `(phase + 1) * delta_eff` has
+        // already been expanded with its current distance, and every
+        // remaining relaxation (the settled nodes' heavy edges) produces a
+        // candidate distance of at least `(phase + 1) * delta_eff`. If
+        // `end`'s distance is below that threshold, it is final and the
+        // heavy pass can be skipped.
+        if u64::from(unpack_dist(state[end].load(Ordering::Acquire)))
+            < (((phase as u64) + 1) << shift)
+        {
+            break 'phases;
         }
 
         // Heavy pass happens next.
@@ -654,27 +674,18 @@ fn delta_parallel_core(
             if requeue.is_empty() {
                 break;
             }
+            requeued_total += requeue.len();
             pending = requeue;
         }
 
         phase += 1;
         epoch += 1;
 
-        // Early termination: bucket `phase - 1` (and all earlier buckets) has
-        // been fully processed, so every node whose tentative distance is
-        // below `phase * delta_eff` is settled. If `end`'s distance falls
-        // below that threshold, it is final: any remaining candidate path
-        // would have to pass through a node with tentative distance >=
-        // phase * delta_eff, and can only be longer.
-        if u64::from(unpack_dist(state[end].load(Ordering::Acquire))) < (phase as u64) << shift {
-            break 'phases;
-        }
-
         // Adapt the bucket width (adaptive mode only); re-bucketing happens
         // on this single-threaded path and bumps the epoch so the settled
         // dedup stays sound across renumbering.
         if adaptive {
-            match tracker.end_of_phase(phase_settled, cascades) {
+            match tracker.end_of_phase(settled_count + requeued_total, cascades) {
                 Adapt::Grow if shift < MAX_SHIFT => {
                     widen_buckets(&mut buckets, &mut phase);
                     epoch += 1;
@@ -737,15 +748,20 @@ fn unpack_prev(packed: u64) -> usize {
 /// Attempt to relax one edge with a lock-free compare-and-swap on the packed
 /// (distance, predecessor) state. On success, records the target bucket and
 /// node in `insertions`.
+///
+/// `from_dist` is the caller's snapshot of `from`'s current distance, loaded
+/// once per node expansion instead of once per edge: a concurrent improvement
+/// to `from` records its own insertion (and re-queues `from`), so a
+/// per-expansion snapshot is sufficient.
 fn try_relax(
     state: &[AtomicU64],
     from: usize,
+    from_dist: u32,
     neighbour: usize,
     weight: u32,
     shift: u32,
     insertions: &mut Insertions,
 ) {
-    let from_dist = unpack_dist(state[from].load(Ordering::Acquire));
     let new_distance = from_dist + weight;
 
     let mut current = state[neighbour].load(Ordering::Acquire);
@@ -779,9 +795,11 @@ fn relax_light_node(
     shift: u32,
     insertions: &mut Insertions,
 ) {
+    // One distance snapshot per node expansion, not one atomic load per edge.
+    let from_dist = unpack_dist(state[node].load(Ordering::Acquire));
     for &(neighbour, weight) in &graph[node] {
         if weight < width {
-            try_relax(state, node, neighbour, weight, shift, insertions);
+            try_relax(state, node, from_dist, neighbour, weight, shift, insertions);
         }
     }
 }
@@ -800,9 +818,11 @@ fn relax_heavy_node(
     shift: u32,
     insertions: &mut Insertions,
 ) {
+    // One distance snapshot per node expansion, not one atomic load per edge.
+    let from_dist = unpack_dist(state[node].load(Ordering::Acquire));
     for &(neighbour, weight) in &graph[node] {
         if weight >= width || (width == 1 && weight == 0) {
-            try_relax(state, node, neighbour, weight, shift, insertions);
+            try_relax(state, node, from_dist, neighbour, weight, shift, insertions);
         }
     }
 }
@@ -1444,6 +1464,78 @@ mod tests {
                     "parallel vs binary, seed={seed}, end={end}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_early_exit_bucket_boundaries() {
+        // The early exit before the final bucket's heavy pass uses
+        // `dist < (phase + 1) * width`; targets whose distances land exactly
+        // on bucket boundaries (or just below them) are the risky cases.
+        // With Δ = 4, this graph places optimal distances at 4, 8, 12, 16
+        // (exact boundaries) and 3, 5, 7 (just below/above them).
+        let graph = vec![
+            vec![(1, 3), (2, 4)], // 0 -> 1 (3), 0 -> 2 (4)
+            vec![(3, 4), (4, 5)], // 1 -> 3 (4), 1 -> 4 (5)
+            vec![(3, 1), (4, 8)], // 2 -> 3 (1), 2 -> 4 (8)
+            vec![(4, 4), (5, 7)], // 3 -> 4 (4), 3 -> 5 (7)
+            vec![(5, 4), (6, 9)], // 4 -> 5 (4), 4 -> 6 (9)
+            vec![(6, 4)],         // 5 -> 6 (4)
+            vec![],
+        ];
+        // Expected distances: 3, 4, 5, 8, 12, 16.
+        let expected = [3u32, 4, 5, 8, 12, 16];
+
+        for end in 1..graph.len() {
+            let (_, dist_bin) = dijkstra_binary(0, end, &graph);
+            assert_eq!(dist_bin, Some(expected[end - 1]), "binary, end={end}");
+            for delta in [1u32, 4, 16] {
+                let (seq_path, seq_dist) = dijkstra_delta_with_delta(0, end, &graph, delta);
+                let (par_path, par_dist) =
+                    dijkstra_delta_parallel_with_delta(0, end, &graph, delta);
+                assert_eq!(seq_dist, dist_bin, "sequential delta={delta}, end={end}");
+                assert_eq!(par_dist, dist_bin, "parallel delta={delta}, end={end}");
+                assert_valid_shortest_path(&graph, 0, end, &seq_path, seq_dist);
+                assert_valid_shortest_path(&graph, 0, end, &par_path, par_dist);
+            }
+            let (_, dist_ad) = dijkstra_delta(0, end, &graph);
+            let (_, dist_par_ad) = dijkstra_delta_parallel(0, end, &graph);
+            assert_eq!(dist_ad, dist_bin, "adaptive, end={end}");
+            assert_eq!(dist_par_ad, dist_bin, "adaptive parallel, end={end}");
+        }
+    }
+
+    #[test]
+    fn test_early_exit_all_targets_cross_check() {
+        // The early exit before the final bucket's heavy pass must never cut
+        // a phase whose relaxations could still improve the target:
+        // cross-check EVERY node as a target against the binary heap, across
+        // fixed and adaptive widths, sequential and parallel.
+        let mut rng = fastrand::Rng::with_seed(4242);
+        let num_nodes = 120;
+        let mut graph = vec![Vec::new(); num_nodes];
+        for i in 0..num_nodes {
+            for j in (i + 1)..num_nodes {
+                if rng.f64() < 0.05 {
+                    let weight = rng.u32(1..=60);
+                    graph[i].push((j, weight));
+                    graph[j].push((i, weight));
+                }
+            }
+        }
+
+        for end in 0..num_nodes {
+            let (_, expected) = dijkstra_binary(0, end, &graph);
+            for delta in [1u32, 2, 4, 16] {
+                let (_, ds) = dijkstra_delta_with_delta(0, end, &graph, delta);
+                let (_, dp) = dijkstra_delta_parallel_with_delta(0, end, &graph, delta);
+                assert_eq!(ds, expected, "sequential delta={delta}, end={end}");
+                assert_eq!(dp, expected, "parallel delta={delta}, end={end}");
+            }
+            let (_, da) = dijkstra_delta(0, end, &graph);
+            let (_, dap) = dijkstra_delta_parallel(0, end, &graph);
+            assert_eq!(da, expected, "adaptive sequential, end={end}");
+            assert_eq!(dap, expected, "adaptive parallel, end={end}");
         }
     }
 

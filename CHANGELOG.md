@@ -52,6 +52,29 @@ and the project follows Semantic Versioning.
   it still generates a fresh random instance per run (seed logged).
 - Graph generators shared by the bench targets moved into
   `benches/support/mod.rs`.
+- **Parallel Delta-stepping internal improvements** (AUDIT.md Sections 4, 7a,
+  7c, 8b):
+  - the adaptive width tracker now receives the *deduplicated* settled count
+    per phase (previously raw batch entries, including stale duplicates, were
+    counted), matching what the sequential variant reports;
+  - the width-1 fast path no longer dispatches a Rayon round that performs no
+    relaxation and only shuffles nodes between buffers;
+  - both drivers now check for early termination *before* the final bucket's
+    heavy pass (once the target's tentative distance is below
+    `(phase + 1) · Δ`, every remaining relaxation can only produce
+    candidates at or above that threshold, so the target is final), skipping
+    the last heavy pass and the `start == end` work entirely;
+  - the lock-free relaxation loads a node's distance once per expansion
+    instead of once per edge.
+  - Measured impact on the reference cases: sequential delta −18 % (sparse) /
+    −52 % (dense), parallel delta −33 % / −63 %. With the corrected
+    (parse-free) baselines, sequential delta is now the fastest implementation
+    on the dense reference case (~2.4× vs the binary heap) and tied with it on
+    the sparse one. On the 20k-node pinned-seed showcase the effect is larger
+    still: sequential delta ~10× faster than the binary heap and ~6× faster
+    than Dial (the early exit cuts the phase count to the target's bucket, and
+    the parallel variant's per-phase machinery no longer pays off at that
+    scale).
 
 ## [0.7.0] - 2026-12-29
 
