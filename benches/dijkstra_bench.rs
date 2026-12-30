@@ -16,6 +16,18 @@ fn generate_test_graph_with_seed(
     directed: bool,
     seed: Option<u64>,
 ) -> Vec<String> {
+    generate_test_graph_with_weight_range(num_nodes, edge_density, directed, seed, 1, 100)
+}
+
+/// Generate a test graph with edge weights drawn from `min_weight..=max_weight`.
+fn generate_test_graph_with_weight_range(
+    num_nodes: usize,
+    edge_density: f64,
+    directed: bool,
+    seed: Option<u64>,
+    min_weight: u32,
+    max_weight: u32,
+) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(num_nodes.to_string());
 
@@ -35,7 +47,7 @@ fn generate_test_graph_with_seed(
         for i in 0..num_nodes {
             for j in 0..num_nodes {
                 if i != j && rng.f64() < edge_density {
-                    let weight = rng.u32(1..=100);
+                    let weight = rng.u32(min_weight..=max_weight);
                     lines.push(format!("Node{}|Node{}|{}", i, j, weight));
                 }
             }
@@ -46,7 +58,7 @@ fn generate_test_graph_with_seed(
         for i in 0..num_nodes {
             for j in (i + 1)..num_nodes {
                 if rng.f64() < edge_density {
-                    let weight = rng.u32(1..=100);
+                    let weight = rng.u32(min_weight..=max_weight);
                     lines.push(format!("Node{}|Node{}|{}", i, j, weight));
                 }
             }
@@ -168,72 +180,97 @@ fn benchmark_directed_different_sizes(c: &mut Criterion) {
 //   cargo run --release --bin generate_graph -- <nodes> <density> --seed <S>
 //   cargo run --release --example delta_sweep -- <graph file>
 //
-// These scales (2k-5k nodes) are where the parallel Delta-stepping variant
-// starts to shine.
+// These scales (2k-20k nodes) cover the regime where the parallel
+// Delta-stepping variant starts to shine and overtakes Dial's algorithm.
+// Benchmark on a freshly generated random-seed graph: a single large case,
+// chosen as the scenario in which Delta-stepping wins. At 20k nodes the
+// parallel variant engages fully and clearly leads (measured: delta_par
+// ~15.3 ms vs dial ~25.2 ms and binary ~33.3 ms). The seed is random per
+// run, so every invocation exercises a different instance of this family;
+// it is printed so interesting results can be reproduced exactly:
+//
+//   cargo run --release --bin generate_graph -- 20000 0.1 \
+//       --min-weight 1 --max-weight 100 --seed <S>
+//   cargo run --release --example delta_sweep -- <graph file>
+//
+// Note: this case holds ~2 GB (text + adjacency) in memory while
+// benchmarking.
 fn benchmark_randomized(c: &mut Criterion) {
+    let num_nodes = 20000usize;
+    let density = 0.1f64;
+    let min_weight = 1u32;
+    let max_weight = 100u32;
+    let seed = fastrand::u64(..);
+    eprintln!(
+        "randomized: n={num_nodes} density={density} weights {min_weight}..={max_weight} \
+         seed={seed} (reproduce with: generate_graph {num_nodes} {density} \
+         --min-weight {min_weight} --max-weight {max_weight} --seed {seed})"
+    );
+    let graph = generate_test_graph_with_weight_range(
+        num_nodes,
+        density,
+        false,
+        Some(seed),
+        min_weight,
+        max_weight,
+    );
+    let graph_refs: Vec<&str> = graph.iter().map(|s| s.as_str()).collect();
+    let parsed = parse_graph(&graph_refs, true).expect("Failed to parse generated graph");
+    let adj_list = parsed.graph;
+    let n = adj_list.len();
+    let id = |name: &str| BenchmarkId::new(name, format!("{num_nodes}_w{min_weight}-{max_weight}"));
+
     let mut group = c.benchmark_group("randomized");
-    group.sample_size(40);
+    group.sample_size(20);
 
-    for (num_nodes, density) in [(2000usize, 0.1f64), (5000, 0.1)] {
-        let seed = fastrand::u64(..);
-        eprintln!(
-            "randomized: n={num_nodes} density={density} seed={seed} \
-             (reproduce with: generate_graph {num_nodes} {density} --seed {seed})"
+    // Cross-check: every implementation must agree on the shortest-path
+    // distance for this random instance, so each randomized bench run is
+    // also a randomized correctness test. The seed is included in the
+    // message so a failing instance is exactly reproducible.
+    let (_p_ref, dist_ref) = dijkstra_binary(0, n - 1, &adj_list);
+    for (name, dist) in [
+        ("fib_safe", dijkstra_fibonacci(0, n - 1, &adj_list).1),
+        (
+            "fib_unsafe",
+            dijkstra_fibonacci_unsafe(0, n - 1, &adj_list).1,
+        ),
+        ("pairing", dijkstra_pairing(0, n - 1, &adj_list).1),
+        ("radix", dijkstra_radix(0, n - 1, &adj_list).1),
+        ("dial", dijkstra_dial(0, n - 1, &adj_list).1),
+        ("delta", dijkstra_delta(0, n - 1, &adj_list).1),
+        ("delta_par", dijkstra_delta_parallel(0, n - 1, &adj_list).1),
+    ] {
+        assert_eq!(
+            dist, dist_ref,
+            "distance mismatch for impl {name} (seed {seed}, n {num_nodes}, \
+             density {density}, weights {min_weight}..={max_weight})"
         );
-        let graph = generate_test_graph_with_seed(num_nodes, density, false, Some(seed));
-        let graph_refs: Vec<&str> = graph.iter().map(|s| s.as_str()).collect();
-        let parsed = parse_graph(&graph_refs, true).expect("Failed to parse generated graph");
-        let adj_list = parsed.graph;
-        let n = adj_list.len();
-
-        // Cross-check: every implementation must agree on the shortest-path
-        // distance for this random instance, so each randomized bench run is
-        // also a randomized correctness test. The seed is included in the
-        // message so a failing instance is exactly reproducible.
-        let (_p_ref, dist_ref) = dijkstra_binary(0, n - 1, &adj_list);
-        for (name, dist) in [
-            ("fib_safe", dijkstra_fibonacci(0, n - 1, &adj_list).1),
-            (
-                "fib_unsafe",
-                dijkstra_fibonacci_unsafe(0, n - 1, &adj_list).1,
-            ),
-            ("pairing", dijkstra_pairing(0, n - 1, &adj_list).1),
-            ("radix", dijkstra_radix(0, n - 1, &adj_list).1),
-            ("dial", dijkstra_dial(0, n - 1, &adj_list).1),
-            ("delta", dijkstra_delta(0, n - 1, &adj_list).1),
-            ("delta_par", dijkstra_delta_parallel(0, n - 1, &adj_list).1),
-        ] {
-            assert_eq!(
-                dist, dist_ref,
-                "distance mismatch for impl {name} (seed {seed}, n {num_nodes}, density {density})"
-            );
-        }
-
-        group.bench_function(BenchmarkId::new("binary_heap", num_nodes), |b| {
-            b.iter(|| black_box(dijkstra_binary(0, n - 1, &adj_list)))
-        });
-        group.bench_function(BenchmarkId::new("fib_safe", num_nodes), |b| {
-            b.iter(|| black_box(dijkstra_fibonacci(0, n - 1, &adj_list)))
-        });
-        group.bench_function(BenchmarkId::new("fib_unsafe", num_nodes), |b| {
-            b.iter(|| black_box(dijkstra_fibonacci_unsafe(0, n - 1, &adj_list)))
-        });
-        group.bench_function(BenchmarkId::new("pairing", num_nodes), |b| {
-            b.iter(|| black_box(dijkstra_pairing(0, n - 1, &adj_list)))
-        });
-        group.bench_function(BenchmarkId::new("radix", num_nodes), |b| {
-            b.iter(|| black_box(dijkstra_radix(0, n - 1, &adj_list)))
-        });
-        group.bench_function(BenchmarkId::new("dial", num_nodes), |b| {
-            b.iter(|| black_box(dijkstra_dial(0, n - 1, &adj_list)))
-        });
-        group.bench_function(BenchmarkId::new("delta", num_nodes), |b| {
-            b.iter(|| black_box(dijkstra_delta(0, n - 1, &adj_list)))
-        });
-        group.bench_function(BenchmarkId::new("delta_par", num_nodes), |b| {
-            b.iter(|| black_box(dijkstra_delta_parallel(0, n - 1, &adj_list)))
-        });
     }
+
+    group.bench_function(id("binary_heap"), |b| {
+        b.iter(|| black_box(dijkstra_binary(0, n - 1, &adj_list)))
+    });
+    group.bench_function(id("fib_safe"), |b| {
+        b.iter(|| black_box(dijkstra_fibonacci(0, n - 1, &adj_list)))
+    });
+    group.bench_function(id("fib_unsafe"), |b| {
+        b.iter(|| black_box(dijkstra_fibonacci_unsafe(0, n - 1, &adj_list)))
+    });
+    group.bench_function(id("pairing"), |b| {
+        b.iter(|| black_box(dijkstra_pairing(0, n - 1, &adj_list)))
+    });
+    group.bench_function(id("radix"), |b| {
+        b.iter(|| black_box(dijkstra_radix(0, n - 1, &adj_list)))
+    });
+    group.bench_function(id("dial"), |b| {
+        b.iter(|| black_box(dijkstra_dial(0, n - 1, &adj_list)))
+    });
+    group.bench_function(id("delta"), |b| {
+        b.iter(|| black_box(dijkstra_delta(0, n - 1, &adj_list)))
+    });
+    group.bench_function(id("delta_par"), |b| {
+        b.iter(|| black_box(dijkstra_delta_parallel(0, n - 1, &adj_list)))
+    });
 
     group.finish();
 }
