@@ -7,6 +7,8 @@ and the project follows Semantic Versioning.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-30
+
 ### Fixed
 
 - Delta-stepping (both the sequential and the parallel variant) now relaxes
